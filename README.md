@@ -204,6 +204,22 @@ OAuth:
 }
 ```
 
+Service Account:
+```json
+{
+  "mcpServers": {
+    "gscServer": {
+      "command": "/FULL/PATH/TO/uvx",
+      "args": ["mcp-search-console"],
+      "env": {
+        "GSC_CREDENTIALS_PATH": "/full/path/to/service_account.json",
+        "GSC_SKIP_OAUTH": "true"
+      }
+    }
+  }
+}
+```
+
 ---
 
 ### Codex CLI
