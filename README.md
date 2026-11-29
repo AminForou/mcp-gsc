@@ -363,7 +363,7 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. |
+| `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Path to your OAuth client secrets JSON. Absolute is safest under `uvx`; `~/...` is expanded. |
 | `GSC_CREDENTIALS` | Service account only | — | **Recommended.** Service account JSON, supplied via file substitution: `{file:~/Documents/service_account.json}`. Needs client support. |
 | `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to the key file. Use it when your client cannot inline files. `GSC_CREDENTIALS` wins when both are set. |
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
