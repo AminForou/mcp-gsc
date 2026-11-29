@@ -259,7 +259,7 @@ OAuth:
         "type": "local",
         "command": ["uvx", "mcp-search-console"],
         "environment": {
-          "GSC_OAUTH_CLIENT_SECRETS_FILE": "~/Documents/client_secrets.json"
+          "GSC_OAUTH_CLIENT_SECRETS_FILE": "/full/path/to/client_secrets.json"
         }
       }
     }
