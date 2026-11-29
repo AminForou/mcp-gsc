@@ -113,6 +113,14 @@ READONLY_SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
 WRITE_SCOPES = ["https://www.googleapis.com/auth/webmasters"]
 SCOPES = WRITE_SCOPES if ALLOW_DESTRUCTIVE else READONLY_SCOPES
 
+def _redact(value: str, limit: int = 120) -> str:
+    """Shorten a value for error messages, so a mistyped or wrongly substituted
+    credential (e.g. a whole service account JSON) is not echoed into client logs."""
+    if len(value) <= limit:
+        return value
+    return f"{value[:limit]}... ({len(value)} chars)"
+
+
 def get_gsc_service():
     """
     Returns an authorized Search Console service object.
@@ -128,15 +136,15 @@ def get_gsc_service():
     # import (e.g. by test frameworks or MCP hosts that scope env vars narrowly).
     if GSC_CREDENTIALS_PATH and not os.path.exists(GSC_CREDENTIALS_PATH):
         raise FileNotFoundError(
-            f"GSC_CREDENTIALS_PATH is set to {GSC_CREDENTIALS_PATH!r} but the file "
-            f"does not exist. "
+            f"GSC_CREDENTIALS_PATH is set to {_redact(GSC_CREDENTIALS_PATH)!r} but the "
+            f"file does not exist. "
             f"If running via uvx, this MUST be an absolute path to your service account "
             f"credentials JSON file — placing the file in your project folder is not "
             f"sufficient because uvx runs the code from an internal cache directory."
         )
     if GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
         raise FileNotFoundError(
-            f"GSC_OAUTH_CLIENT_SECRETS_FILE is set to {OAUTH_CLIENT_SECRETS_FILE!r} "
+            f"GSC_OAUTH_CLIENT_SECRETS_FILE is set to {_redact(OAUTH_CLIENT_SECRETS_FILE)!r} "
             f"but the file does not exist. "
             f"If running via uvx, this MUST be an absolute path to your OAuth "
             f"client_secrets.json file."
