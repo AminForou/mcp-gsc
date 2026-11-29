@@ -9,6 +9,9 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 ## What's New
 
+### Unreleased
+- **New `GSC_CREDENTIALS` variable for service accounts** — the key can be supplied inline, so clients with file substitution (e.g. OpenCode's `{file:...}`) need no absolute path. `GSC_CREDENTIALS_PATH` remains the option for clients that cannot inline files. (#63)
+
 ### [0.4.2] — November 2026
 - **Read-only OAuth tokens work again, and a failed refresh no longer deletes your token** — the server now requests only the scope it needs (read-only by default, write only when `GSC_ALLOW_DESTRUCTIVE=true`) and loads existing tokens with their granted scope, so a `webmasters.readonly` token refreshes instead of being rejected. A transient refresh failure keeps your token file instead of silently deleting it. Thanks [@christian-fastcorp](https://github.com/christian-fastcorp). (#56)
 - **Tools no longer block the event loop** — blocking Search Console API calls now run in a worker thread, so a slow request no longer stalls every other in-flight tool call. Thanks [@kuldiph](https://github.com/kuldiph). (#52)
@@ -100,7 +103,8 @@ On first use, a browser window will open asking you to sign in to your Google ac
 3. Go to [Credentials](https://console.cloud.google.com/apis/credentials) → Create Credentials → **Service Account**
 4. Go to the Keys tab → Add Key → Create new key → JSON → Download
 5. Save the file somewhere permanent (e.g. `~/Documents/service_account.json`)
-6. Add the service account email to your GSC property: Search Console → Settings → Users and permissions → Add user → Full access
+6. Pass the key to the server — `GSC_CREDENTIALS` with file substitution (`{file:~/Documents/service_account.json}`) where your client supports it, otherwise `GSC_CREDENTIALS_PATH` pointing at the file. Don't paste the key into the config. Per-client configs: [Claude Desktop](#claude-desktop) · [Cursor](#cursor) · [Codex CLI](#codex-cli) · [OpenCode](#opencode).
+7. Add the service account email to your GSC property: Search Console → Settings → Users and permissions → Add user → Full access
 
 #### 🎥 Watch the step-by-step setup tutorial for this section
 
@@ -144,7 +148,7 @@ Now configure your AI client:
 
 ---
 
-**Claude Desktop**
+### Claude Desktop
 
 Config file: `~/Library/Application Support/Claude/claude_desktop_config.json`
 
@@ -181,7 +185,7 @@ Service Account:
 
 ---
 
-**Cursor**
+### Cursor
 
 Config file: `~/.cursor/mcp.json`
 
@@ -200,9 +204,25 @@ OAuth:
 }
 ```
 
+Service Account:
+```json
+{
+  "mcpServers": {
+    "gscServer": {
+      "command": "/FULL/PATH/TO/uvx",
+      "args": ["mcp-search-console"],
+      "env": {
+        "GSC_CREDENTIALS_PATH": "/full/path/to/service_account.json",
+        "GSC_SKIP_OAUTH": "true"
+      }
+    }
+  }
+}
+```
+
 ---
 
-**Codex CLI**
+### Codex CLI
 
 Config file: `~/.codex/config.toml`
 
@@ -223,6 +243,50 @@ args = ["mcp-search-console"]
 enabled = true
 env = { GSC_CREDENTIALS_PATH = "/full/path/to/service_account.json", GSC_SKIP_OAUTH = "true" }
 ```
+
+---
+
+### OpenCode
+
+Config file: `opencode.json` (project) or `~/.config/opencode/opencode.json` (global)
+
+OAuth:
+```json
+{
+  "mcp": {
+    "servers": {
+      "gscServer": {
+        "type": "local",
+        "command": ["uvx", "mcp-search-console"],
+        "environment": {
+          "GSC_OAUTH_CLIENT_SECRETS_FILE": "/full/path/to/client_secrets.json"
+        }
+      }
+    }
+  }
+}
+```
+
+Service Account:
+```json
+{
+  "mcp": {
+    "servers": {
+      "gscServer": {
+        "type": "local",
+        "command": ["uvx", "mcp-search-console"],
+        "environment": {
+          "GSC_CREDENTIALS": "{file:~/Documents/service_account.json}",
+          "GSC_SKIP_OAUTH": "true"
+        }
+      }
+    }
+  }
+}
+```
+
+> [!WARNING]
+> Keep secrets out of `opencode.json`. Put the key in its own file and reference it with `{file:...}`; a pasted key ends up in git and in dotfile backups.
 
 ---
 
@@ -316,7 +380,8 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. |
-| `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to your service account JSON key. Always required when using `uvx`. |
+| `GSC_CREDENTIALS` | Service account only | — | Service account JSON, supplied via file substitution: `{file:~/Documents/service_account.json}`. Needs client support. |
+| `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to your service account JSON key. Always required when using `uvx`. `GSC_CREDENTIALS` wins when both are set. |
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
 | `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable add/delete site and delete sitemap tools |
@@ -385,13 +450,13 @@ Then add it permanently:
 echo 'source $HOME/.local/bin/env' >> ~/.zshrc
 ```
 
-### Authentication failed / credentials file not found
+### Authentication failed / credentials not found
 
-Make sure you are using the **absolute path** to your credentials file — not a relative path, not `~/`. Example:
+For service-account auth, use `GSC_CREDENTIALS` with file substitution: `{file:~/Documents/service_account.json}`. If your client cannot inline files, use `GSC_CREDENTIALS_PATH` with an absolute path:
 ```
-/Users/yourname/Documents/client_secrets.json   ✅
-~/Documents/client_secrets.json                 ✅
-client_secrets.json                              ❌
+/Users/yourname/Documents/service_account.json   ✅
+~/Documents/service_account.json                 ✅
+service_account.json                             ❌
 ```
 
 ### MCP only works in Claude Desktop app, not the website
@@ -441,11 +506,12 @@ docker run \
   -e MCP_TRANSPORT=sse \
   -e MCP_HOST=0.0.0.0 \
   -e MCP_PORT=3001 \
-  -e GSC_CREDENTIALS_PATH=/app/credentials.json \
-  -v /path/to/credentials.json:/app/credentials.json \
+  -e GSC_CREDENTIALS="$(cat /path/to/credentials.json)" \
   -p 3001:3001 \
   mcp-gsc
 ```
+
+`GSC_CREDENTIALS_PATH` (mounting the file and passing its path) is the option for hosts that cannot inline files.
 
 ---
 
@@ -472,6 +538,9 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### [Unreleased]
+- **New `GSC_CREDENTIALS` environment variable.** It accepts the service account key inline, so clients with file substitution can reference the key file (`{file:...}`) instead of an absolute path. It takes precedence over `GSC_CREDENTIALS_PATH`, which stays the option for clients without substitution. Malformed JSON fails fast with an error naming the variable. (#63)
 
 ### [0.4.2] — November 2026
 - Fixed OAuth for read-only tokens: the server now requests only the scope the enabled tools need (`webmasters.readonly` by default, the write scope only when `GSC_ALLOW_DESTRUCTIVE=true`) and loads an existing token with its granted scope, so a `webmasters.readonly` token refreshes instead of failing with `invalid_scope`. A failed refresh (or an unreadable token file) no longer deletes the token file — a transient error must not destroy a working credential. (Fixes #56; thanks [@christian-fastcorp](https://github.com/christian-fastcorp))
