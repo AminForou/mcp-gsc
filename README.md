@@ -317,6 +317,7 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 |---|---|---|---|
 | `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. |
 | `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to your service account JSON key. Always required when using `uvx`. |
+| `GSC_CREDENTIALS` | Service account only | — | Raw service account JSON, as an alternative to `GSC_CREDENTIALS_PATH`. Useful when your MCP host can inline file contents (e.g. OpenCode's `{file:./.secrets/service_account.json}`). Takes precedence over the path. |
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
 | `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable add/delete site and delete sitemap tools |

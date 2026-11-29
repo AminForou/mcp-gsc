@@ -55,6 +55,10 @@ def _expand_path(path: Optional[str]) -> Optional[str]:
 # First check if GSC_CREDENTIALS_PATH environment variable is set
 # Then try looking in the script directory and current working directory as fallbacks
 GSC_CREDENTIALS_PATH = _expand_path(os.environ.get("GSC_CREDENTIALS_PATH"))
+# Raw service account JSON supplied through GSC_CREDENTIALS. Lets hosts that can
+# inline file contents (e.g. OpenCode's {file:...} substitution) stay portable
+# without absolute paths. Takes precedence over the file paths below.
+GSC_CREDENTIALS_JSON = os.environ.get("GSC_CREDENTIALS") or None
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 POSSIBLE_CREDENTIAL_PATHS = [
     GSC_CREDENTIALS_PATH,  # First try the environment variable if set
@@ -152,6 +156,18 @@ def get_gsc_service():
             pass
     
     # Try service account authentication
+    if GSC_CREDENTIALS_JSON:
+        try:
+            creds = service_account.Credentials.from_service_account_info(
+                json.loads(GSC_CREDENTIALS_JSON), scopes=SCOPES
+            )
+        except Exception as e:
+            raise ValueError(
+                f"GSC_CREDENTIALS is set but does not contain a usable service account "
+                f"JSON key: {e}"
+            ) from e
+        return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
+
     for cred_path in POSSIBLE_CREDENTIAL_PATHS:
         if cred_path and os.path.exists(cred_path):
             try:

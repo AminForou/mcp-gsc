@@ -218,6 +218,28 @@ class TestAuth(unittest.TestCase):
         self.assertNotIn("~", mod.GSC_CREDENTIALS_PATH)
         self.assertTrue(mod.GSC_CREDENTIALS_PATH.startswith(os.path.expanduser("~")))
 
+    def test_gsc_credentials_raw_json(self):
+        """GSC_CREDENTIALS builds the service from inline JSON without touching disk."""
+        mod = _load_module({
+            "GSC_CREDENTIALS": '{"type": "service_account", "client_email": "a@b.c"}',
+            "GSC_SKIP_OAUTH": "true",
+        })
+        with patch.object(mod, "POSSIBLE_CREDENTIAL_PATHS", []), \
+             patch("gsc_server.service_account.Credentials.from_service_account_info") as from_info, \
+             patch("gsc_server.build") as build:
+            self.assertIsNotNone(mod.get_gsc_service())
+        from_info.assert_called_once_with(
+            {"type": "service_account", "client_email": "a@b.c"}, scopes=mod.SCOPES
+        )
+        build.assert_called_once()
+
+    def test_gsc_credentials_raw_json_invalid_fails_fast(self):
+        """Malformed GSC_CREDENTIALS must raise a message naming the env var."""
+        mod = _load_module({"GSC_CREDENTIALS": "not json", "GSC_SKIP_OAUTH": "true"})
+        with self.assertRaises(ValueError) as ctx:
+            mod.get_gsc_service()
+        self.assertIn("GSC_CREDENTIALS", str(ctx.exception))
+
 
 # ---------------------------------------------------------------------------
 # Shared fixture helper
