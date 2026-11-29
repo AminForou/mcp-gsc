@@ -194,6 +194,24 @@ class TestAuth(unittest.TestCase):
         self.assertIn(missing_path, msg)
         self.assertIn("uvx", msg.lower())
 
+    def test_credentials_error_redacts_long_values(self):
+        """A mis-substituted credential (e.g. OpenCode's {file:...} inlining a whole
+        service account JSON into GSC_CREDENTIALS_PATH) must not be echoed verbatim
+        into the error, which clients log. Regression guard for the secret leak.
+        """
+        secret = '{"type": "service_account", "private_key": "' + "k" * 2000 + '"}'
+        mod = _load_module({
+            "GSC_CREDENTIALS_PATH": secret,
+            "GSC_SKIP_OAUTH": "true",
+        })
+        with self.assertRaises(FileNotFoundError) as ctx:
+            mod.get_gsc_service()
+        msg = str(ctx.exception)
+        self.assertNotIn(secret, msg)
+        self.assertNotIn("k" * 500, msg)
+        self.assertIn("GSC_CREDENTIALS_PATH", msg)
+        self.assertIn("chars)", msg)
+
     def test_gsc_oauth_client_secrets_file_set_but_missing_fails_fast(self):
         """Same symmetry for OAuth: if GSC_OAUTH_CLIENT_SECRETS_FILE is set to a
         nonexistent file, get_gsc_service must fail fast with a clear message
