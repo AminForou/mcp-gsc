@@ -218,6 +218,21 @@ class TestAuth(unittest.TestCase):
         self.assertNotIn("~", mod.GSC_CREDENTIALS_PATH)
         self.assertTrue(mod.GSC_CREDENTIALS_PATH.startswith(os.path.expanduser("~")))
 
+    def test_oauth_client_secrets_raw_json(self):
+        """GSC_OAUTH_CLIENT_SECRETS must build the flow without touching the file path."""
+        mod = _load_module({"GSC_OAUTH_CLIENT_SECRETS": '{"installed": {"client_id": "x"}}'})
+        with patch.object(mod, "InstalledAppFlow") as mock_flow_cls:
+            mod._make_oauth_flow()
+        mock_flow_cls.from_client_config.assert_called_once_with(
+            {"installed": {"client_id": "x"}}, mod.SCOPES
+        )
+        mock_flow_cls.from_client_secrets_file.assert_not_called()
+
+    def test_oauth_client_secrets_raw_json_invalid_fails_fast(self):
+        """Invalid inline JSON must name the variable, not fall through to the file."""
+        mod = _load_module({"GSC_OAUTH_CLIENT_SECRETS": "not-json"})
+        with self.assertRaisesRegex(ValueError, "GSC_OAUTH_CLIENT_SECRETS"):
+            mod._make_oauth_flow()
 
 # ---------------------------------------------------------------------------
 # Shared fixture helper
@@ -987,6 +1002,26 @@ class TestReauthenticate(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Successfully authenticated", result)
             self.assertIn("Previous session deleted", result)
             self.assertTrue(os.path.exists(token_path))
+
+    async def test_uses_inline_client_secrets_when_no_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            token_path = os.path.join(tmpdir, "token.json")
+            mod = _load_module()
+
+            mock_creds = MagicMock()
+            mock_creds.to_json.return_value = '{"token": "new"}'
+
+            with patch.object(mod, "TOKEN_FILE", token_path), \
+                 patch.object(mod, "OAUTH_CLIENT_SECRETS_FILE", os.path.join(tmpdir, "missing.json")), \
+                 patch.object(mod, "GSC_OAUTH_CLIENT_SECRETS_JSON", '{"installed": {"client_id": "x"}}'), \
+                 patch("gsc_server.InstalledAppFlow") as mock_flow_cls:
+                mock_flow = MagicMock()
+                mock_flow.run_local_server.return_value = mock_creds
+                mock_flow_cls.from_client_config.return_value = mock_flow
+                result = await mod.reauthenticate()
+
+            self.assertIn("Successfully authenticated", result)
+            mock_flow_cls.from_client_secrets_file.assert_not_called()
 
     async def test_returns_error_when_no_secrets_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
