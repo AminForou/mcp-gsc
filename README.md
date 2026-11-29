@@ -148,7 +148,7 @@ Now configure your AI client:
 
 ---
 
-##### Claude Desktop
+### Claude Desktop
 
 Config file: `~/Library/Application Support/Claude/claude_desktop_config.json`
 
@@ -185,7 +185,7 @@ Service Account:
 
 ---
 
-##### Cursor
+### Cursor
 
 Config file: `~/.cursor/mcp.json`
 
@@ -206,7 +206,7 @@ OAuth:
 
 ---
 
-##### Codex CLI
+### Codex CLI
 
 Config file: `~/.codex/config.toml`
 
@@ -230,7 +230,7 @@ env = { GSC_CREDENTIALS_PATH = "/full/path/to/service_account.json", GSC_SKIP_OA
 
 ---
 
-##### OpenCode
+### OpenCode
 
 Config file: `opencode.json` (project) or `~/.config/opencode/opencode.json` (global)
 
