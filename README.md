@@ -103,7 +103,7 @@ On first use, a browser window will open asking you to sign in to your Google ac
 3. Go to [Credentials](https://console.cloud.google.com/apis/credentials) → Create Credentials → **Service Account**
 4. Go to the Keys tab → Add Key → Create new key → JSON → Download
 5. Save the file somewhere permanent (e.g. `~/Documents/service_account.json`)
-6. Pass the key to the server — `GSC_CREDENTIALS` with file substitution (`{file:~/Documents/service_account.json}`) where your client supports it, otherwise the deprecated `GSC_CREDENTIALS_PATH` pointing at the file. Don't paste the key into the config.
+6. Pass the key to the server — `GSC_CREDENTIALS` with file substitution (`{file:~/Documents/service_account.json}`) where your client supports it, otherwise the deprecated `GSC_CREDENTIALS_PATH` pointing at the file. Don't paste the key into the config. Per-client configs: [Claude Desktop](#claude-desktop) · [Cursor](#cursor) · [Codex CLI](#codex-cli) · [OpenCode](#opencode).
 7. Add the service account email to your GSC property: Search Console → Settings → Users and permissions → Add user → Full access
 
 #### 🎥 Watch the step-by-step setup tutorial for this section
@@ -148,7 +148,7 @@ Now configure your AI client:
 
 ---
 
-**Claude Desktop**
+##### Claude Desktop
 
 Config file: `~/Library/Application Support/Claude/claude_desktop_config.json`
 
@@ -185,7 +185,7 @@ Service Account:
 
 ---
 
-**Cursor**
+##### Cursor
 
 Config file: `~/.cursor/mcp.json`
 
@@ -206,7 +206,7 @@ OAuth:
 
 ---
 
-**Codex CLI**
+##### Codex CLI
 
 Config file: `~/.codex/config.toml`
 
@@ -230,7 +230,7 @@ env = { GSC_CREDENTIALS_PATH = "/full/path/to/service_account.json", GSC_SKIP_OA
 
 ---
 
-**OpenCode**
+##### OpenCode
 
 Config file: `opencode.json` (project) or `~/.config/opencode/opencode.json` (global)
 
