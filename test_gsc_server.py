@@ -1087,3 +1087,30 @@ class TestEventLoopNotBlocked(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCredentialFileTypes(unittest.TestCase):
+
+    def _write(self, tmpdir, payload):
+        path = os.path.join(tmpdir, "creds.json")
+        with open(path, "w") as f:
+            json.dump(payload, f)
+        return path
+
+    def test_service_account_key_uses_service_account_loader(self):
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._write(tmpdir, {"type": "service_account"})
+            with patch.object(mod.service_account.Credentials, "from_service_account_file", return_value="sa") as sa, \
+                 patch.object(mod.google.auth, "load_credentials_from_file") as generic:
+                self.assertEqual(mod._load_credentials_file(path), "sa")
+            sa.assert_called_once_with(path, scopes=mod.SCOPES)
+            generic.assert_not_called()
+
+    def test_impersonated_adc_file_uses_generic_loader(self):
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._write(tmpdir, {"type": "impersonated_service_account"})
+            with patch.object(mod.google.auth, "load_credentials_from_file", return_value=("imp", None)) as generic:
+                self.assertEqual(mod._load_credentials_file(path), "imp")
+            generic.assert_called_once_with(path, scopes=mod.SCOPES)
