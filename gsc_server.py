@@ -92,6 +92,11 @@ SKIP_OAUTH = os.environ.get("GSC_SKIP_OAUTH", "").lower() in ("true", "1", "yes"
 # Default is false — set GSC_ALLOW_DESTRUCTIVE=true to enable these tools.
 ALLOW_DESTRUCTIVE = os.environ.get("GSC_ALLOW_DESTRUCTIVE", "false").lower() in ("true", "1", "yes")
 
+# Non-destructive writes (submit_sitemap). Default is false. Lets a deployment submit
+# sitemaps without also enabling add_site/delete_site/delete_sitemap.
+# GSC_ALLOW_DESTRUCTIVE=true implies this flag.
+ALLOW_WRITE = ALLOW_DESTRUCTIVE or os.environ.get("GSC_ALLOW_WRITE", "false").lower() in ("true", "1", "yes")
+
 # Data state for search analytics queries.
 # "all"   → includes fresh/unconfirmed data, matches the GSC dashboard (default)
 # "final" → only confirmed data, which lags 2-3 days behind the dashboard
@@ -111,7 +116,7 @@ DATA_STATE = _raw_data_state
 # (see issue #56), so keep this aligned with what the enabled tools really need.
 READONLY_SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
 WRITE_SCOPES = ["https://www.googleapis.com/auth/webmasters"]
-SCOPES = WRITE_SCOPES if ALLOW_DESTRUCTIVE else READONLY_SCOPES
+SCOPES = WRITE_SCOPES if ALLOW_WRITE else READONLY_SCOPES
 
 def get_gsc_service():
     """
@@ -329,7 +334,7 @@ URL Inspection & Indexing:
 Sitemaps:
   - get_sitemaps: List all sitemaps for a site
   - list_sitemaps_enhanced: Detailed sitemap info including errors and warnings
-  - manage_sitemaps: Submit or delete sitemaps (requires GSC_ALLOW_DESTRUCTIVE=true for delete)
+  - manage_sitemaps: Submit or delete sitemaps (submit requires GSC_ALLOW_WRITE=true; delete requires GSC_ALLOW_DESTRUCTIVE=true)
 
 Destructive (disabled by default, set GSC_ALLOW_DESTRUCTIVE=true to enable):
   - add_site: Add a new property to GSC
@@ -1581,6 +1586,11 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         sitemap_url: The full URL of the sitemap to submit
     """
+    if not ALLOW_WRITE:
+        return (
+            "Safety: submit_sitemap writes to your GSC account and needs the write scope. "
+            "Set GSC_ALLOW_WRITE=true (or GSC_ALLOW_DESTRUCTIVE=true) in your environment to enable it."
+        )
     try:
         service = get_gsc_service()
         

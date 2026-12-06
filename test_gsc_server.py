@@ -27,6 +27,7 @@ def _load_module(env_overrides: dict | None = None):
         "GSC_SKIP_OAUTH": "true",          # prevent live OAuth attempts by default
         "GSC_DATA_STATE": "all",
         "GSC_ALLOW_DESTRUCTIVE": "false",
+        "GSC_ALLOW_WRITE": "false",
         **(env_overrides or {}),
     }
     with patch.dict(os.environ, env, clear=False):
@@ -911,6 +912,41 @@ class TestGetSitemapDetails(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["status"], "processed")
         self.assertEqual(data["content_breakdown"][0]["submitted"], 500)
 
+
+
+class TestAllowWrite(unittest.IsolatedAsyncioTestCase):
+
+    def test_readonly_scope_by_default(self):
+        mod = _load_module()
+        self.assertEqual(mod.SCOPES, mod.READONLY_SCOPES)
+
+    def test_write_scope_with_allow_write(self):
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
+        self.assertEqual(mod.SCOPES, mod.WRITE_SCOPES)
+        self.assertFalse(mod.ALLOW_DESTRUCTIVE)
+
+    def test_destructive_implies_write(self):
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "true"})
+        self.assertTrue(mod.ALLOW_WRITE)
+        self.assertEqual(mod.SCOPES, mod.WRITE_SCOPES)
+
+    async def test_submit_sitemap_blocked_by_default(self):
+        mod = _load_module()
+        result = await mod.submit_sitemap("https://example.com/", "https://example.com/sitemap.xml")
+        self.assertIn("Safety", result)
+
+    async def test_submit_allowed_but_delete_blocked_with_allow_write(self):
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
+        service = _make_service()
+        service.sitemaps().submit().execute.return_value = {}
+        service.sitemaps().get().execute.return_value = {}
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.submit_sitemap("https://example.com/", "https://example.com/sitemap.xml")
+        self.assertNotIn("Safety", result)
+        result = await mod.delete_sitemap("https://example.com/", "https://example.com/sitemap.xml")
+        self.assertIn("Safety", result)
+        result = await mod.delete_site("https://example.com/")
+        self.assertIn("Safety", result)
 
 # ---------------------------------------------------------------------------
 # TestSafetyGuards
