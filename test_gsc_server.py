@@ -35,6 +35,9 @@ def _load_module(env_overrides: dict | None = None):
         "GSC_CONFIG_DIR": _TEST_CONFIG_DIR,
         **(env_overrides or {}),
     }
+    writes_log = os.path.join(_TEST_CONFIG_DIR, "writes.log")
+    if os.path.exists(writes_log):
+        os.remove(writes_log)
     with patch.dict(os.environ, env, clear=False):
         if "gsc_server" in sys.modules:
             del sys.modules["gsc_server"]
@@ -231,6 +234,16 @@ class TestAuth(unittest.TestCase):
         self.assertNotIn("~", mod.GSC_CREDENTIALS_PATH)
         self.assertTrue(mod.GSC_CREDENTIALS_PATH.startswith(os.path.expanduser("~")))
 
+    def test_unfilled_mcpb_placeholder_means_unset(self):
+        """An MCPB host passes "${user_config.x}" through when an optional field is empty."""
+        mod = _load_module({
+            "GSC_CREDENTIALS_PATH": "${user_config.service_account_file}",
+            "GSC_OAUTH_CLIENT_SECRETS_FILE": "${user_config.oauth_client_secrets_file}",
+        })
+        self.assertIsNone(mod.GSC_CREDENTIALS_PATH)
+        self.assertFalse(mod.GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT)
+        self.assertEqual(mod.OAUTH_CLIENT_SECRETS_FILE, os.path.join(mod.SCRIPT_DIR, "client_secrets.json"))
+
 
 # ---------------------------------------------------------------------------
 # Shared fixture helper
@@ -239,6 +252,52 @@ class TestAuth(unittest.TestCase):
 def _make_service():
     """Return a MagicMock that mimics the Google Search Console service object."""
     return MagicMock()
+
+
+def _is_freshness_query(body) -> bool:
+    """The last-10-days date query _settled_through sends."""
+    ten_days_ago = (datetime.now().date() - timedelta(days=10)).strftime("%Y-%m-%d")
+    return body.get("dimensions") == ["date"] and body.get("startDate") == ten_days_ago
+
+
+def _routed_service(route, freshness=None):
+    """Service whose query responses come from ``route(body)``.
+
+    Responses depend on the request body, not call order, because tools now run their
+    queries concurrently. The freshness lookup gets ``freshness`` (default: no metadata
+    and no final rows, so settled_through is None).
+    """
+    service = _make_service()
+
+    def query(siteUrl, body):
+        request = MagicMock()
+        if _is_freshness_query(body):
+            if callable(freshness):
+                request.execute.return_value = freshness(body)
+            else:
+                request.execute.return_value = freshness or {}
+        else:
+            request.execute.return_value = route(body)
+        return request
+
+    service.searchanalytics().query.side_effect = query
+    return service
+
+
+def _analytics_service(rows, total):
+    """Service whose dimensioned queries return ``rows`` and total queries return ``total``."""
+    service = _make_service()
+
+    def query(siteUrl, body):
+        request = MagicMock()
+        if _is_freshness_query(body):
+            request.execute.return_value = {}
+        else:
+            request.execute.return_value = {"rows": rows} if body.get("dimensions") else {"rows": [total]}
+        return request
+
+    service.searchanalytics().query.side_effect = query
+    return service
 
 
 # ---------------------------------------------------------------------------
@@ -644,14 +703,12 @@ class TestGetPerformanceOverview(unittest.IsolatedAsyncioTestCase):
 
     async def test_returns_json_with_totals_and_trend(self):
         mod = _load_module()
-        service = _make_service()
-        service.searchanalytics().query().execute.side_effect = [
-            {"rows": [{"keys": [], "clicks": 500, "impressions": 5000, "ctr": 0.1, "position": 12.0}]},
-            {"rows": [
-                {"keys": ["2026-04-01"], "clicks": 250, "impressions": 2500, "ctr": 0.1, "position": 12.0},
-                {"keys": ["2026-04-02"], "clicks": 250, "impressions": 2500, "ctr": 0.1, "position": 12.0},
-            ]},
-        ]
+        totals = {"rows": [{"keys": [], "clicks": 500, "impressions": 5000, "ctr": 0.1, "position": 12.0}]}
+        trend = {"rows": [
+            {"keys": ["2026-04-01"], "clicks": 250, "impressions": 2500, "ctr": 0.1, "position": 12.0},
+            {"keys": ["2026-04-02"], "clicks": 250, "impressions": 2500, "ctr": 0.1, "position": 12.0},
+        ]}
+        service = _routed_service(lambda body: trend if body["dimensions"] else totals)
         with patch("gsc_server.get_gsc_service", return_value=service):
             result = await mod.get_performance_overview("https://example.com/")
         data = json.loads(result)
@@ -772,11 +829,10 @@ class TestCompareSearchPeriods(unittest.IsolatedAsyncioTestCase):
 
     async def test_returns_json_comparison(self):
         mod = _load_module()
-        service = _make_service()
-        service.searchanalytics().query().execute.side_effect = [
-            {"rows": [{"keys": ["seo"], "clicks": 100, "impressions": 1000, "ctr": 0.1, "position": 5.0}]},
-            {"rows": [{"keys": ["seo"], "clicks": 120, "impressions": 1100, "ctr": 0.11, "position": 4.5}]},
-        ]
+        service = _routed_service(lambda body: {
+            "2026-03-01": {"rows": [{"keys": ["seo"], "clicks": 100, "impressions": 1000, "ctr": 0.1, "position": 5.0}]},
+            "2026-04-01": {"rows": [{"keys": ["seo"], "clicks": 120, "impressions": 1100, "ctr": 0.11, "position": 4.5}]},
+        }[body["startDate"]])
         with patch("gsc_server.get_gsc_service", return_value=service):
             result = await mod.compare_search_periods(
                 "https://example.com/",
@@ -789,11 +845,10 @@ class TestCompareSearchPeriods(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["comparison"][0]["key"], ["seo"])
 
     async def _compare(self, mod, p1_row, p2_row):
-        service = _make_service()
-        service.searchanalytics().query().execute.side_effect = [
-            {"rows": [p1_row]},
-            {"rows": [p2_row]},
-        ]
+        service = _routed_service(lambda body: {
+            "2026-04-01": {"rows": [p1_row]},
+            "2026-03-01": {"rows": [p2_row]},
+        }[body["startDate"]])
         with patch("gsc_server.get_gsc_service", return_value=service):
             result = await mod.compare_search_periods(
                 "https://example.com/",
@@ -831,11 +886,10 @@ class TestCompareSearchPeriods(unittest.IsolatedAsyncioTestCase):
         # Key present only in Period 1 → Period 2 baseline is zero, so pct is null
         # rather than dividing by zero.
         mod = _load_module()
-        service = _make_service()
-        service.searchanalytics().query().execute.side_effect = [
-            {"rows": [{"keys": ["seo"], "clicks": 10, "impressions": 100, "ctr": 0.1, "position": 5.0}]},
-            {"rows": []},
-        ]
+        service = _routed_service(lambda body: {
+            "2026-04-01": {"rows": [{"keys": ["seo"], "clicks": 10, "impressions": 100, "ctr": 0.1, "position": 5.0}]},
+            "2026-03-01": {"rows": []},
+        }[body["startDate"]])
         with patch("gsc_server.get_gsc_service", return_value=service):
             result = await mod.compare_search_periods(
                 "https://example.com/",
@@ -981,6 +1035,121 @@ class TestSafetyGuards(unittest.IsolatedAsyncioTestCase):
         with patch("gsc_server.get_gsc_service", return_value=service):
             result = await mod.delete_sitemap("https://example.com/", "https://example.com/sitemap.xml")
         self.assertNotIn("Safety", result)
+
+
+# ---------------------------------------------------------------------------
+# TestSafeWrites
+# ---------------------------------------------------------------------------
+
+def _write_log(mod) -> list:
+    if not os.path.exists(mod.WRITES_LOG):
+        return []
+    with open(mod.WRITES_LOG) as f:
+        return [json.loads(line) for line in f]
+
+
+class TestSafeWrites(unittest.IsolatedAsyncioTestCase):
+
+    SITE = "https://example.com/"
+    SITEMAP = "https://example.com/sitemap.xml"
+
+    async def test_dry_run_never_calls_the_api(self):
+        for destructive in ("false", "true"):
+            mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": destructive})
+            with patch("gsc_server.get_gsc_service") as get_service:
+                results = {
+                    "add_site": await mod.add_site(self.SITE, dry_run=True),
+                    "delete_site": await mod.delete_site(self.SITE, dry_run=True),
+                    "submit_sitemap": await mod.submit_sitemap(self.SITE, self.SITEMAP, dry_run=True),
+                    "delete_sitemap": await mod.delete_sitemap(self.SITE, self.SITEMAP, dry_run=True),
+                }
+            get_service.assert_not_called()
+            for tool, result in results.items():
+                data = json.loads(result)
+                self.assertTrue(data["dry_run"], tool)
+                self.assertEqual(data["tool"], tool)
+            self.assertEqual(
+                json.loads(results["delete_sitemap"])["request"],
+                {
+                    "method": "DELETE",
+                    "url": "https://searchconsole.googleapis.com/webmasters/v3/sites/"
+                           "https%3A%2F%2Fexample.com%2F/sitemaps/https%3A%2F%2Fexample.com%2Fsitemap.xml",
+                },
+            )
+            self.assertEqual(json.loads(results["add_site"])["request"]["method"], "PUT")
+            blocked_note = "GSC_ALLOW_DESTRUCTIVE" in json.loads(results["delete_site"])["note"]
+            self.assertEqual(blocked_note, destructive == "false")
+            self.assertNotIn("GSC_ALLOW_DESTRUCTIVE", json.loads(results["submit_sitemap"])["note"])
+            self.assertEqual([e["outcome"] for e in _write_log(mod)], ["dry_run"] * 4)
+
+    async def test_manage_sitemaps_passes_dry_run(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service") as get_service:
+            result = await mod.manage_sitemaps(self.SITE, "delete", self.SITEMAP, dry_run=True)
+        get_service.assert_not_called()
+        self.assertTrue(json.loads(result)["dry_run"])
+
+    async def test_writes_are_logged_with_outcome(self):
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
+        await mod.delete_site(self.SITE)
+        service = _make_service()
+        service.sitemaps().submit().execute.side_effect = Exception("quota")
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            failed = await mod.submit_sitemap(self.SITE, self.SITEMAP)
+        self.assertTrue(failed.isError)
+        service.sitemaps().submit().execute.side_effect = None
+        service.sitemaps().submit().execute.return_value = {}
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            await mod.submit_sitemap(self.SITE, self.SITEMAP)
+
+        log = _write_log(mod)
+        self.assertEqual([e["outcome"] for e in log], ["blocked", "error", "success"])
+        self.assertEqual(log[0]["tool"], "delete_site")
+        self.assertEqual(log[0]["args"], {"site_url": self.SITE})
+        self.assertIn("quota", log[1]["detail"])
+        self.assertEqual(
+            log[2]["args"], {"site_url": self.SITE, "sitemap_url": self.SITEMAP, "force": False}
+        )
+        self.assertFalse(log[2]["dry_run"])
+        self.assertIn("time", log[2])
+
+    async def test_repeat_submit_within_24h_is_skipped(self):
+        mod = _load_module()
+        service = _make_service()
+        service.sitemaps().submit().execute.return_value = {}
+        submit = service.sitemaps().submit()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            await mod.submit_sitemap(self.SITE, self.SITEMAP)
+            calls_after_first = submit.execute.call_count
+            repeat = await mod.submit_sitemap(self.SITE, self.SITEMAP)
+            self.assertEqual(submit.execute.call_count, calls_after_first)
+            forced = await mod.submit_sitemap(self.SITE, self.SITEMAP, force=True)
+            other = await mod.submit_sitemap(self.SITE, "https://example.com/other.xml")
+
+        self.assertIsInstance(repeat, str)
+        data = json.loads(repeat)
+        self.assertTrue(data["skipped"])
+        self.assertIn("force=true", data["note"])
+        self.assertIn("Successfully submitted", forced)
+        self.assertIn("Successfully submitted", other)
+        self.assertEqual(submit.execute.call_count, calls_after_first + 2)
+        self.assertEqual(
+            [e["outcome"] for e in _write_log(mod)], ["success", "skipped", "success", "success"]
+        )
+
+    async def test_submit_older_than_24h_is_sent(self):
+        mod = _load_module()
+        old = (datetime.now(mod.timezone.utc) - timedelta(hours=25)).isoformat(timespec="seconds")
+        with open(mod.WRITES_LOG, "w") as f:
+            f.write(json.dumps({
+                "time": old, "tool": "submit_sitemap", "outcome": "success", "dry_run": False,
+                "args": {"site_url": self.SITE, "sitemap_url": self.SITEMAP, "force": False},
+            }) + "\n")
+        service = _make_service()
+        service.sitemaps().submit().execute.return_value = {}
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.submit_sitemap(self.SITE, self.SITEMAP)
+        self.assertIn("Successfully submitted", result)
 
 
 # ---------------------------------------------------------------------------
@@ -1132,6 +1301,241 @@ class TestEventLoopNotBlocked(unittest.IsolatedAsyncioTestCase):
             f"two concurrent calls took {elapsed:.2f}s; serialised would be "
             f"~{serialised:.2f}s, so the event loop is being blocked",
         )
+
+
+class TestCoverage(unittest.IsolatedAsyncioTestCase):
+    """Dimensioned results report the share of the true total their rows carry."""
+
+    ROWS = [
+        {"keys": ["a"], "clicks": 30, "impressions": 300, "ctr": 0.1, "position": 3.0},
+        {"keys": ["b"], "clicks": 10, "impressions": 200, "ctr": 0.05, "position": 6.0},
+    ]
+    TOTAL = {"clicks": 100, "impressions": 1000, "ctr": 0.1, "position": 5.0}
+
+    async def test_search_analytics_reports_share_of_total(self):
+        mod = _load_module()
+        service = _analytics_service(self.ROWS, self.TOTAL)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_search_analytics("sc-domain:example.com"))
+        cov = data["coverage"]
+        self.assertEqual(cov["total_clicks"], 100)
+        self.assertEqual(cov["clicks_share"], 0.4)
+        self.assertEqual(cov["impressions_share"], 0.5)
+        total_body = next(
+            c.kwargs["body"] for c in service.searchanalytics().query.call_args_list
+            if "dimensions" not in c.kwargs["body"]
+        )
+        self.assertNotIn("rowLimit", total_body)
+
+    async def test_date_only_query_has_no_coverage(self):
+        mod = _load_module()
+        service = _analytics_service(self.ROWS, self.TOTAL)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_search_analytics("sc-domain:example.com", dimensions="date"))
+        self.assertNotIn("coverage", data)
+        bodies = [c.kwargs["body"] for c in service.searchanalytics().query.call_args_list]
+        self.assertFalse(any("dimensions" not in b for b in bodies), "no total query for date-only")
+
+    async def test_advanced_analytics_total_keeps_filters(self):
+        mod = _load_module()
+        service = _analytics_service(self.ROWS, self.TOTAL)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_advanced_search_analytics(
+                "sc-domain:example.com", dimensions="page",
+                filter_dimension="country", filter_expression="usa",
+            ))
+        self.assertEqual(data["coverage"]["clicks_share"], 0.4)
+        self.assertIn("per page", data["coverage"]["note"])
+        total_body = next(
+            c.kwargs["body"] for c in service.searchanalytics().query.call_args_list
+            if "dimensions" not in c.kwargs["body"]
+        )
+        self.assertEqual(total_body["dimensionFilterGroups"][0]["filters"][0]["expression"], "usa")
+
+    async def test_page_query_totals_are_true_totals(self):
+        mod = _load_module()
+        service = _analytics_service(self.ROWS, self.TOTAL)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_search_by_page_query(
+                "sc-domain:example.com", "https://example.com/page/"
+            ))
+        self.assertEqual(data["totals"]["clicks"], 100)
+        self.assertEqual(data["coverage"]["rows_clicks"], 40)
+
+
+class TestFreshness(unittest.IsolatedAsyncioTestCase):
+    """Results say which days Google has finished processing."""
+
+    ROW = {"keys": ["seo"], "clicks": 10, "impressions": 100, "ctr": 0.1, "position": 5.0}
+    TOTAL = {"rows": [{"clicks": 10, "impressions": 100, "ctr": 0.1, "position": 5.0}]}
+
+    def _route(self, body):
+        return {"rows": [self.ROW]} if body.get("dimensions") else self.TOTAL
+
+    @staticmethod
+    def _days_ago(n):
+        return (datetime.now().date() - timedelta(days=n)).strftime("%Y-%m-%d")
+
+    async def test_settled_through_from_first_incomplete_date(self):
+        mod = _load_module()
+        service = _routed_service(
+            self._route, freshness={"rows": [], "metadata": {"firstIncompleteDate": self._days_ago(2)}}
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_search_analytics("sc-domain:example.com"))
+        self.assertEqual(data["freshness"], {
+            "data_state": "all",
+            "settled_through": self._days_ago(3),
+            "window_includes_unsettled_days": True,
+        })
+
+    async def test_fallback_uses_latest_final_date(self):
+        mod = _load_module()
+        seen = []
+
+        def freshness(body):
+            seen.append(body["dataState"])
+            if body["dataState"] == "all":
+                return {"rows": [{"keys": [self._days_ago(1)]}]}
+            return {"rows": [{"keys": [self._days_ago(5)]}, {"keys": [self._days_ago(4)]}]}
+
+        service = _routed_service(self._route, freshness=freshness)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_search_by_page_query("sc-domain:example.com", "https://example.com/p"))
+        self.assertEqual(seen, ["all", "final"])
+        self.assertEqual(data["freshness"]["settled_through"], self._days_ago(4))
+        self.assertTrue(data["freshness"]["window_includes_unsettled_days"])
+
+    async def test_final_data_state_has_no_unsettled_days(self):
+        mod = _load_module()
+        service = _routed_service(
+            self._route, freshness={"metadata": {"firstIncompleteDate": self._days_ago(2)}}
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_advanced_search_analytics(
+                "sc-domain:example.com", data_state="final"
+            ))
+        self.assertEqual(data["freshness"]["data_state"], "final")
+        self.assertFalse(data["freshness"]["window_includes_unsettled_days"])
+
+    async def test_lookup_failure_does_not_fail_the_tool(self):
+        mod = _load_module()
+
+        def freshness(body):
+            raise RuntimeError("quota")
+
+        service = _routed_service(self._route, freshness=freshness)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_performance_overview("sc-domain:example.com"))
+        self.assertIsNone(data["freshness"]["settled_through"])
+        self.assertIsNone(data["freshness"]["window_includes_unsettled_days"])
+
+    async def test_lookup_is_cached_per_property(self):
+        mod = _load_module()
+        service = _routed_service(
+            self._route, freshness={"metadata": {"firstIncompleteDate": self._days_ago(2)}}
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            await mod.get_search_analytics("sc-domain:example.com")
+            await mod.get_search_analytics("sc-domain:example.com")
+        bodies = [c.kwargs["body"] for c in service.searchanalytics().query.call_args_list]
+        self.assertEqual(sum(_is_freshness_query(b) for b in bodies), 1)
+
+    async def _compare(self, mod, period1_end, period2_end):
+        service = _routed_service(
+            lambda body: {"rows": [self.ROW]},
+            freshness={"metadata": {"firstIncompleteDate": "2026-04-21"}},
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            return json.loads(await mod.compare_search_periods(
+                "sc-domain:example.com", "2026-04-01", period1_end, "2026-03-01", period2_end
+            ))
+
+    async def test_compare_warns_when_only_one_period_is_unsettled(self):
+        mod = _load_module()
+        data = await self._compare(mod, "2026-04-28", "2026-03-28")
+        self.assertTrue(data["period1"]["freshness"]["window_includes_unsettled_days"])
+        self.assertFalse(data["period2"]["freshness"]["window_includes_unsettled_days"])
+        self.assertEqual(len(data["warnings"]), 1)
+        self.assertIn("Period 1", data["warnings"][0])
+        self.assertIn("2026-04-20", data["warnings"][0])
+
+    async def test_compare_has_no_warning_when_both_periods_are_settled(self):
+        mod = _load_module()
+        data = await self._compare(mod, "2026-04-20", "2026-03-28")
+        self.assertEqual(data["warnings"], [])
+
+
+class TestDiagnoseTrafficDrop(unittest.IsolatedAsyncioTestCase):
+
+    async def test_windows_end_on_settled_data_and_find_the_drop(self):
+        mod = _load_module()
+        today = datetime.now().date()
+        settled = today - timedelta(days=3)
+        cur_start = settled - timedelta(days=13)
+        prev_start = cur_start - timedelta(days=14)
+        fmt = lambda d: d.strftime("%Y-%m-%d")
+        series = [
+            {"keys": [fmt(prev_start + timedelta(days=i))], "clicks": 100 if i < 21 else 40, "impressions": 1000}
+            for i in range(28)
+        ]
+        pages = {
+            fmt(cur_start): [
+                {"keys": ["https://example.com/a"], "clicks": 10, "impressions": 500, "position": 9.0},
+                {"keys": ["https://example.com/b"], "clicks": 50, "impressions": 500, "position": 3.0},
+            ],
+            fmt(prev_start): [
+                {"keys": ["https://example.com/a"], "clicks": 80, "impressions": 900, "position": 4.0},
+                {"keys": ["https://example.com/b"], "clicks": 50, "impressions": 500, "position": 3.0},
+                {"keys": ["https://example.com/c"], "clicks": 20, "impressions": 200, "position": 6.0},
+            ],
+        }
+        totals = {fmt(cur_start): 100, fmt(prev_start): 200}
+
+        def route(body):
+            dims = body.get("dimensions")
+            if not dims:
+                return {"rows": [{"clicks": totals[body["startDate"]], "impressions": 5000, "ctr": 0.02, "position": 7.0}]}
+            if dims == ["date"]:
+                return {"rows": series}
+            if dims == ["page"]:
+                return {"rows": pages[body["startDate"]]}
+            return {"rows": []}
+
+        service = _routed_service(route, freshness={"metadata": {"firstIncompleteDate": fmt(today - timedelta(days=2))}})
+        inspected = []
+
+        def fake_inspect(site_url, url):
+            inspected.append(url)
+            return {"url": url, "index_verdict": "PASS"}
+
+        with patch("gsc_server.get_gsc_service", return_value=service), \
+             patch("gsc_server._inspect_single_url", side_effect=fake_inspect):
+            data = json.loads(await mod.diagnose_traffic_drop("sc-domain:example.com", days=14))
+
+        self.assertEqual(data["current"]["end"], fmt(settled))
+        self.assertEqual(data["current"]["start"], fmt(cur_start))
+        self.assertEqual(data["previous"]["start"], fmt(prev_start))
+        self.assertFalse(data["freshness"]["window_includes_unsettled_days"])
+        self.assertEqual(data["change"]["clicks"], -100)
+        self.assertEqual(data["change"]["clicks_pct"], -50.0)
+        self.assertEqual(data["step_down"]["date"], fmt(prev_start + timedelta(days=21)))
+        self.assertEqual(data["step_down"]["change_pct"], -60.0)
+        self.assertEqual(
+            [p["key"] for p in data["top_losing_pages"]],
+            ["https://example.com/a", "https://example.com/c"],
+        )
+        self.assertEqual(data["top_losing_pages"][0]["click_diff"], -70)
+        self.assertEqual(inspected, ["https://example.com/a", "https://example.com/c"])
+        self.assertEqual(len(data["index_check"]), 2)
+        self.assertEqual(data["coverage"]["pages"]["total_clicks"], 100)
+
+    async def test_failure_is_an_error(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", side_effect=Exception("boom")):
+            result = await mod.diagnose_traffic_drop("sc-domain:example.com")
+        self.assertTrue(result.isError)
+        self.assertIn("boom", _text(result))
 
 
 class TestToolErrorFlag(unittest.IsolatedAsyncioTestCase):

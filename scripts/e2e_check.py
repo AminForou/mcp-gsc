@@ -3,12 +3,15 @@
 Needs no Google credentials: the server is started with an empty config dir and a
 service-account path that does not exist, so every Google call fails at auth. What
 this checks is the MCP surface itself: the handshake, the tool list and schemas,
-and that failures come back with isError set and the hand-written message.
+that failures come back with isError set and the hand-written message, and that a
+write dry run previews the request without touching Google.
 
 Usage:
     python scripts/e2e_check.py /path/to/venv/bin/mcp-search-console
+    python scripts/e2e_check.py uv run --directory /path/to/unpacked-mcpb gsc_server.py
 """
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -19,7 +22,7 @@ from mcp.client.stdio import stdio_client
 MIN_TOOLS = 21
 
 
-async def run(server_cmd: str) -> int:
+async def run(server_cmd: str, server_args: list[str]) -> int:
     failures = []
 
     def check(name: str, ok: bool, detail: str = "") -> None:
@@ -36,7 +39,7 @@ async def run(server_cmd: str) -> int:
             "GSC_ALLOW_DESTRUCTIVE": "false",
         }
         env.pop("GSC_OAUTH_CLIENT_SECRETS_FILE", None)
-        params = StdioServerParameters(command=server_cmd, args=[], env=env)
+        params = StdioServerParameters(command=server_cmd, args=server_args, env=env)
 
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -94,11 +97,32 @@ async def run(server_cmd: str) -> int:
                 caps = await session.call_tool("get_capabilities", {})
                 check("get_capabilities succeeds without auth", not caps.isError)
 
+                delete_sitemap_tool = next((t for t in tools if t.name == "delete_sitemap"), None)
+                if delete_sitemap_tool and "dry_run" in delete_sitemap_tool.inputSchema.get("properties", {}):
+                    preview = await session.call_tool("delete_sitemap", {
+                        "site_url": "sc-domain:example.com",
+                        "sitemap_url": "https://example.com/sitemap.xml",
+                        "dry_run": True,
+                    })
+                    text = preview.content[0].text if preview.content else ""
+                    try:
+                        data = json.loads(text)
+                    except ValueError:
+                        data = {}
+                    check(
+                        "delete_sitemap dry run previews without auth or the destructive flag",
+                        not preview.isError and data.get("dry_run") is True
+                        and data.get("request", {}).get("method") == "DELETE",
+                        text[:200],
+                    )
+                else:
+                    print("SKIP  delete_sitemap dry run (not in this version)")
+
     print(f"\n{len(failures)} failed" if failures else "\nall checks passed")
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
-    sys.exit(asyncio.run(run(sys.argv[1])))
+    sys.exit(asyncio.run(run(sys.argv[1], sys.argv[2:])))

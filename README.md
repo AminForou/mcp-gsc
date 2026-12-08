@@ -54,6 +54,7 @@ See the full version history in the [Changelog](#changelog) below.
 | `compare_search_periods` | Compare performance between two time periods | Site URL, two date ranges |
 | `get_search_by_page_query` | Search terms driving traffic to a specific page | Site URL, page URL |
 | `get_advanced_search_analytics` | Analytics with filters by country, device, query, page | Site URL |
+| `diagnose_traffic_drop` | One-call drop diagnosis: totals change, the day clicks stepped down, top losing pages and queries, index check on the biggest losers | Site URL |
 | `inspect_url_enhanced` | Detailed crawl/index status for a URL | Site URL, page URL |
 | `batch_url_inspection` | Inspect up to 10 URLs at once | Site URL, list of URLs |
 | `check_indexing_issues` | Check multiple URLs for indexing problems | Site URL, list of URLs |
@@ -62,7 +63,12 @@ See the full version history in the [Changelog](#changelog) below.
 | `manage_sitemaps` | Submit or delete sitemaps | Site URL, action |
 | `reauthenticate` | Re-run the OAuth browser login (switch accounts) | Nothing |
 
-*Ask your AI assistant to "call get_capabilities" for the full list of all 20 tools.*
+*Ask your AI assistant to "call get_capabilities" for the full list of all 22 tools.*
+
+Analytics results also tell the assistant how far to trust them:
+
+- **`coverage`:** the true total for the same dates and filters, and the share of it the returned rows carry. Google drops anonymized queries and caps rows, so summing rows can miss most of the traffic.
+- **`freshness`:** `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` adds a warning when only one period includes partial days.
 
 ---
 
@@ -112,6 +118,14 @@ On first use, a browser window will open asking you to sign in to your Google ac
 ---
 
 ### Step 2 — Installation
+
+#### Claude Desktop: one-click install
+
+1. Download `mcp-search-console-<version>.mcpb` from the [latest release](https://github.com/AminForou/mcp-gsc/releases/latest).
+2. Double-click it (or drag it into Claude Desktop, under **Settings > Extensions**).
+3. In the install dialog, choose your OAuth client secrets file from Step 1, or a service account key. Leave **Allow add/delete tools** off unless you need them.
+
+Claude Desktop installs the Python dependencies for you. On first use a browser window opens for Google sign-in. Using another client (Cursor, Claude Code, Windsurf)? Use Option A below.
 
 #### Option A — uvx (Recommended)
 
@@ -410,6 +424,12 @@ By default, `add_site`, `delete_site`, and `delete_sitemap` are disabled. To ena
 ```json
 "GSC_ALLOW_DESTRUCTIVE": "true"
 ```
+
+Every tool that changes Search Console (`add_site`, `delete_site`, `submit_sitemap`, `delete_sitemap`, and `manage_sitemaps` submit/delete) also has these safeguards:
+
+- **Dry run:** pass `dry_run: true` to get the exact request (HTTP method and URL) without sending it. It works even when destructive tools are disabled, so the assistant can show you the change before you turn them on.
+- **Write log:** every attempt (sent, dry run, blocked, skipped, or failed) is appended as one JSON line to `writes.log`, in the same folder as `token.json` (`~/Library/Application Support/mcp-gsc/` on macOS, `~/.config/mcp-gsc/` on Linux, `%LOCALAPPDATA%\mcp-gsc\mcp-gsc\` on Windows, or `GSC_CONFIG_DIR`).
+- **No repeat sitemap submits:** submitting the same sitemap again within 24 hours of a successful submit is skipped with a note, since Google recrawls on its own schedule. Pass `force: true` to send it anyway.
 
 ---
 

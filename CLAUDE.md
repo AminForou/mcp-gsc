@@ -68,6 +68,11 @@ async def my_new_tool(site_url: str) -> str:
         return _tool_error(f"Error: {str(e)}")
 ```
 
+Tools that change Search Console (add/delete site, submit/delete sitemap) take
+`dry_run: bool = False` and go through `_guarded_write(...)`, which handles the dry-run
+preview, the `GSC_ALLOW_DESTRUCTIVE` guard, and the `writes.log` audit line (next to
+`TOKEN_FILE`). Put the real API call in a private `_name()` coroutine and pass it in.
+
 ## Running tests
 
 ```bash
