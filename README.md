@@ -467,6 +467,8 @@ MCP_TRANSPORT=sse MCP_HOST=0.0.0.0 MCP_PORT=3001 python gsc_server.py
 | `MCP_HOST` | `127.0.0.1` | Host to bind |
 | `MCP_PORT` | `3001` | Port to bind |
 
+> **Warning:** the HTTP transport has no authentication. With the default `MCP_HOST=127.0.0.1`, DNS-rebinding protection stays on, so web pages you visit cannot reach the server through your browser. Binding any other address (such as `0.0.0.0`) turns that protection off and lets anyone who can reach the port read your Search Console data, and use any write tools you have enabled. Only do this behind a firewall or an authenticating reverse proxy.
+
 ### Docker
 
 ```bash

@@ -1095,6 +1095,75 @@ class TestSafetyGuards(unittest.IsolatedAsyncioTestCase):
 
 
 # ---------------------------------------------------------------------------
+# TestFilePermissions (#70) and TestDnsRebinding (#68)
+# ---------------------------------------------------------------------------
+
+@unittest.skipIf(os.name == "nt", "POSIX permission bits")
+class TestFilePermissions(unittest.TestCase):
+
+    def _mode(self, path):
+        return os.stat(path).st_mode & 0o777
+
+    def test_write_token_is_private_and_replaces_loose_file(self):
+        mod = _load_module()
+        with open(mod.TOKEN_FILE, "w") as f:
+            f.write("old")
+        os.chmod(mod.TOKEN_FILE, 0o644)
+        creds = MagicMock()
+        creds.to_json.return_value = '{"token": "new"}'
+        try:
+            mod._write_token(creds)
+            self.assertEqual(self._mode(mod.TOKEN_FILE), 0o600)
+            with open(mod.TOKEN_FILE) as f:
+                self.assertEqual(f.read(), '{"token": "new"}')
+            self.assertFalse(os.path.exists(mod.TOKEN_FILE + ".tmp"))
+        finally:
+            os.remove(mod.TOKEN_FILE)
+
+    def test_existing_loose_token_is_tightened_on_import(self):
+        token = os.path.join(_TEST_CONFIG_DIR, "token.json")
+        with open(token, "w") as f:
+            f.write("{}")
+        os.chmod(token, 0o644)
+        try:
+            _load_module()
+            self.assertEqual(self._mode(token), 0o600)
+        finally:
+            os.remove(token)
+
+    def test_writes_log_is_private(self):
+        mod = _load_module()
+        mod._log_write("submit_sitemap", {}, "dry_run")
+        self.assertEqual(self._mode(mod.WRITES_LOG), 0o600)
+
+    def test_new_config_dir_is_private(self):
+        new_dir = os.path.join(tempfile.mkdtemp(prefix="mcp-gsc-test-"), "cfg")
+        _load_module({"GSC_CONFIG_DIR": new_dir})
+        self.assertEqual(self._mode(new_dir), 0o700)
+
+
+class TestDnsRebinding(unittest.TestCase):
+
+    def _run_main(self, host):
+        mod = _load_module()
+        with patch.dict(os.environ, {"MCP_TRANSPORT": "sse", "MCP_HOST": host}), \
+             patch.object(mod.mcp, "run"):
+            mod.main()
+        return mod.mcp.settings.transport_security
+
+    def test_protection_stays_on_for_loopback(self):
+        for host in ("127.0.0.1", "localhost"):
+            with self.subTest(host=host):
+                self.assertTrue(self._run_main(host).enable_dns_rebinding_protection)
+
+    def test_protection_off_for_remote_bind(self):
+        with self.assertLogs(level="WARNING") as logs:
+            security = self._run_main("0.0.0.0")
+        self.assertFalse(security.enable_dns_rebinding_protection)
+        self.assertIn("no authentication", "\n".join(logs.output))
+
+
+# ---------------------------------------------------------------------------
 # TestAllowWrite (GSC_ALLOW_WRITE, from PR #71)
 # ---------------------------------------------------------------------------
 

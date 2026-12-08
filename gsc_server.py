@@ -89,17 +89,49 @@ GSC_OAUTH_CLIENT_SECRETS_JSON = os.environ.get("GSC_OAUTH_CLIENT_SECRETS") or No
 # Token file path for storing OAuth tokens.
 # Stored in the user config directory so it survives uvx updates (which replace SCRIPT_DIR).
 # Override with GSC_CONFIG_DIR env var for Docker/power users.
+_CONFIG_DIR_EXPLICIT = bool(os.environ.get("GSC_CONFIG_DIR"))
 _CONFIG_DIR = os.environ.get("GSC_CONFIG_DIR") or user_config_dir("mcp-gsc")
-os.makedirs(_CONFIG_DIR, exist_ok=True)
+os.makedirs(_CONFIG_DIR, mode=0o700, exist_ok=True)
 TOKEN_FILE = os.path.join(_CONFIG_DIR, "token.json")
 # One JSON line per attempted write (including dry runs and blocked calls).
 WRITES_LOG = os.path.join(_CONFIG_DIR, "writes.log")
+
+
+def _chmod_private(path: str, mode: int) -> None:
+    """Best-effort permission tightening (a no-op beyond read-only on Windows)."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _write_token(creds) -> None:
+    """Save OAuth credentials readable by the current user only (issue #70).
+
+    Written to a 0600 temp file and renamed over TOKEN_FILE, so the refresh token
+    is never world-readable, not even briefly, and a crash cannot leave half a file.
+    """
+    tmp = TOKEN_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as token:
+        token.write(creds.to_json())
+    _chmod_private(tmp, 0o600)
+    os.replace(tmp, TOKEN_FILE)
+
 
 # Silently migrate token from old location (SCRIPT_DIR) on first run after upgrade.
 # Existing users never need to re-authenticate.
 _OLD_TOKEN = os.path.join(SCRIPT_DIR, "token.json")
 if os.path.exists(_OLD_TOKEN) and not os.path.exists(TOKEN_FILE):
     shutil.move(_OLD_TOKEN, TOKEN_FILE)
+
+# Tokens written by 0.4.x and earlier were created with the default umask (often 0644).
+# A GSC_CONFIG_DIR may be a shared or mounted folder, so only our own default dir is chmodded.
+if not _CONFIG_DIR_EXPLICIT:
+    _chmod_private(_CONFIG_DIR, 0o700)
+for _private_file in (TOKEN_FILE, WRITES_LOG):
+    if os.path.exists(_private_file):
+        _chmod_private(_private_file, 0o600)
 
 # Environment variable to skip OAuth authentication
 SKIP_OAUTH = os.environ.get("GSC_SKIP_OAUTH", "").lower() in ("true", "1", "yes")
@@ -289,9 +321,7 @@ def get_gsc_service_oauth():
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
-                # Save the refreshed credentials
-                with open(TOKEN_FILE, 'w') as token:
-                    token.write(creds.to_json())
+                _write_token(creds)
             except Exception as e:
                 # Refresh failed (revoked/expired refresh token, network error, or a
                 # scope mismatch). Do NOT delete the token file — a transient failure
@@ -307,10 +337,7 @@ def get_gsc_service_oauth():
             # Start OAuth flow — opens a browser window on macOS even from MCP subprocess.
             flow = _make_oauth_flow()
             creds = flow.run_local_server(port=0)
-            
-            # Save the credentials for future use
-            with open(TOKEN_FILE, 'w') as token:
-                token.write(creds.to_json())
+            _write_token(creds)
     
     # Build and return the service
     return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
@@ -374,7 +401,8 @@ def _log_write(tool: str, args: Dict[str, Any], outcome: str, detail: Optional[s
     if detail:
         entry["detail"] = detail[:500]
     try:
-        with open(WRITES_LOG, "a") as f:
+        fd = os.open(WRITES_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
             f.write(json.dumps(entry) + "\n")
     except OSError:
         pass
@@ -2322,10 +2350,7 @@ async def reauthenticate() -> str:
         # macOS can open browsers via webbrowser.open() regardless of TTY state.
         flow = _make_oauth_flow()
         creds = flow.run_local_server(port=0)
-
-        # Save the new credentials for future use
-        with open(TOKEN_FILE, "w") as token:
-            token.write(creds.to_json())
+        _write_token(creds)
 
         msg = "Successfully authenticated with a new Google account."
         if token_deleted:
@@ -2334,6 +2359,9 @@ async def reauthenticate() -> str:
 
     except Exception as e:
         return _tool_error(f"Error during reauthentication: {str(e)}")
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def main():
@@ -2349,16 +2377,25 @@ def main():
         mcp.run(transport="stdio")
     elif transport in {"sse", "http"}:
         # mcp SDK >= 1.27 removed the host/port kwargs from run() (they must be
-        # set on mcp.settings instead) and enabled DNS-rebinding protection with
-        # a Host allowlist of localhost only — which 421s the remote/Docker
-        # binding the operator explicitly opted into via MCP_HOST. Disable that
-        # check for the documented remote path. See issues #30 and #33.
+        # set on mcp.settings instead) and enables DNS-rebinding protection with
+        # a localhost-only Host allowlist. That allowlist is right for a loopback
+        # bind and stops a malicious web page from reaching the server through
+        # the user's browser (issue #68), so it stays on. A non-loopback MCP_HOST
+        # would get 421 for every request, so the check is turned off only for
+        # the remote/Docker binding the operator opted into (issues #30, #33).
         mcp.settings.host = host
         mcp.settings.port = port
-        try:
-            mcp.settings.transport_security.enable_dns_rebinding_protection = False
-        except Exception:
-            pass
+        if host not in _LOOPBACK_HOSTS:
+            logging.warning(
+                "MCP_HOST=%s is not a loopback address: DNS-rebinding protection is off and "
+                "the server has no authentication. Anyone who can reach this port can read "
+                "your Search Console data. Put it behind an authenticating proxy or a firewall.",
+                host,
+            )
+            try:
+                mcp.settings.transport_security.enable_dns_rebinding_protection = False
+            except Exception:
+                pass
         mcp.run(transport="sse")
     else:
         raise ValueError(
