@@ -10,13 +10,13 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 ## What's New
 
 ### [0.5.0] — December 2026
-- **Numbers you can trust.** Analytics results now include `coverage` (the true total and the share of it the rows carry, since Google drops anonymized queries) and `freshness` (the last day Google has finished processing). See [Available Tools](#available-tools).
+- **Totals and data freshness in analytics results.** Results now include `coverage`, the property total for the same dates and filters next to what the returned rows add up to, and `freshness`, the last day Google has finished processing. See [Available Tools](#available-tools).
 - **New `diagnose_traffic_drop` tool:** one call returns the change in totals, the day clicks stepped down, the top losing pages and queries, and an index check on the biggest losers.
 - **Claude Desktop one-click install:** download the `.mcpb` file from the [latest release](https://github.com/AminForou/mcp-gsc/releases/latest) and double-click it. See [Step 2](#claude-desktop-one-click-install).
-- **Safer writes:** every write tool has `dry_run`, every attempt is logged to `writes.log`, repeat sitemap submits within 24 hours are skipped, and the new `GSC_ALLOW_WRITE=true` enables sitemap submits without the delete tools. Thanks [@erickOz](https://github.com/erickOz). (#71)
+- **Write tool options:** `dry_run` previews any write without sending it, each attempt is logged to `writes.log`, a sitemap submitted in the last 24 hours is not resubmitted unless you pass `force`, and the new `GSC_ALLOW_WRITE=true` enables sitemap submits without the delete tools. Thanks [@erickOz](https://github.com/erickOz). (#71)
 - **More ways to pass credentials:** `GSC_CREDENTIALS` and `GSC_OAUTH_CLIENT_SECRETS` accept the JSON itself instead of a path, and `GSC_CREDENTIALS_PATH` accepts keyless impersonation files. Thanks [@rozsazoltan](https://github.com/rozsazoltan) and [@erickOz](https://github.com/erickOz). (#63, #65, #66, #67, #72)
 - **Security fixes:** the OAuth token is now readable by your user only, and the HTTP transport keeps DNS-rebinding protection on when bound to localhost. Thanks [@pzr21](https://github.com/pzr21). (#68, #70)
-- **Accuracy fixes** in `compare_search_periods`, `check_indexing_issues`, `get_performance_overview`, `get_sitemaps`, and `get_search_by_page_query`. Thanks [@michsko544](https://github.com/michsko544). (#74 to #79)
+- **Bug fixes** in `compare_search_periods`, `check_indexing_issues`, `get_performance_overview`, `get_sitemaps`, and `get_search_by_page_query`. Thanks [@michsko544](https://github.com/michsko544). (#74 to #79)
 - **Behavior changes:** `submit_sitemap` now needs `GSC_ALLOW_WRITE=true` (or `GSC_ALLOW_DESTRUCTIVE=true`). `get_sitemaps` renames `indexed_urls` to `submitted_urls`. See the [Changelog](#changelog) for details.
 
 See the full version history in the [Changelog](#changelog) below.
@@ -71,9 +71,9 @@ See the full version history in the [Changelog](#changelog) below.
 
 *Ask your AI assistant to "call get_capabilities" for the full list of all 22 tools.*
 
-Analytics results also tell the assistant how far to trust them:
+Analytics results also include two context fields:
 
-- **`coverage`:** the true total for the same dates and filters, and the share of it the returned rows carry. Google drops anonymized queries and caps rows, so summing rows can miss most of the traffic.
+- **`coverage`:** the total for the same dates and filters, and the share of it the returned rows carry. Google leaves anonymized queries out of the rows and limits how many rows a query returns, so the rows can add up to less than the total.
 - **`freshness`:** `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` adds a warning when only one period includes partial days.
 
 ---
@@ -519,7 +519,7 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ### [0.5.0] — December 2026
 
 New:
-- Analytics tools (`get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`) return `coverage`: the true total for the same dates and filters from a query without dimensions, and the share of it the returned rows carry.
+- Analytics tools (`get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`) return `coverage`: the total for the same dates and filters, from a query without dimensions, and the share of it the returned rows carry.
 - `get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`, `get_performance_overview`, and `compare_search_periods` return `freshness`: `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` warns when only one period includes partial days.
 - New `diagnose_traffic_drop` tool: compares the last `days` with the window before, finds the day clicks stepped down, lists the top losing pages and queries, and inspects the biggest losing pages.
 - Claude Desktop extension (`.mcpb`), attached to each GitHub release.
@@ -539,7 +539,7 @@ Fixes:
 - `compare_search_periods` reads up to 25,000 rows per period (was 1,000) and reports `rows_capped` for each. Items missing from a period that hit the limit are counted in `beyond_row_limit_items` and kept out of the ranking, since their change is unknown. (Fixes #76; thanks [@michsko544](https://github.com/michsko544))
 - `check_indexing_issues`: URLs that could not be inspected (quota, permission, or timeout errors) go to a new `inspection_failed` list and count, instead of being reported as not indexed. (Fixes #77; thanks [@michsko544](https://github.com/michsko544))
 - `get_performance_overview`: the daily trend no longer drops the last day. The date range is inclusive, so it now asks for `days + 1` rows. (Fixes #75; thanks [@michsko544](https://github.com/michsko544))
-- `get_search_by_page_query`: totals come from the page's real total instead of a sum of the returned rows, and a page whose queries are all anonymized returns those totals with empty `rows` and a note, instead of "no data". (Fixes #78; thanks [@michsko544](https://github.com/michsko544))
+- `get_search_by_page_query`: totals come from a query for the whole page instead of a sum of the returned rows, and a page whose queries are all anonymized returns those totals with empty `rows` and a note, instead of "no data". (Fixes #78; thanks [@michsko544](https://github.com/michsko544))
 
 Breaking:
 - `submit_sitemap` (and `manage_sitemaps` submit) now return an error unless `GSC_ALLOW_WRITE=true` or `GSC_ALLOW_DESTRUCTIVE=true`. Before, it was allowed without a flag but failed with a 403 on the default read-only scope.
