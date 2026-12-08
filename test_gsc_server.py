@@ -33,6 +33,7 @@ def _load_module(env_overrides: dict | None = None):
         "GSC_DATA_STATE": "all",
         "GSC_ALLOW_DESTRUCTIVE": "false",
         "GSC_ALLOW_WRITE": "false",
+        "GSC_CREDENTIALS": "",
         "GSC_CONFIG_DIR": _TEST_CONFIG_DIR,
         **(env_overrides or {}),
     }
@@ -245,6 +246,28 @@ class TestAuth(unittest.TestCase):
         self.assertIn("GSC_OAUTH_CLIENT_SECRETS_FILE", msg)
         self.assertIn(missing_path, msg)
         self.assertIn("uvx", msg.lower())
+
+    def test_gsc_credentials_raw_json(self):
+        """GSC_CREDENTIALS builds the service from inline JSON without touching disk."""
+        mod = _load_module({
+            "GSC_CREDENTIALS": '{"type": "service_account", "client_email": "a@b.c"}',
+            "GSC_CREDENTIALS_PATH": "/tmp/definitely-does-not-exist-pr-65.json",
+        })
+        with patch.object(mod, "POSSIBLE_CREDENTIAL_PATHS", []), \
+             patch("gsc_server.service_account.Credentials.from_service_account_info") as from_info, \
+             patch("gsc_server.build") as build:
+            self.assertIsNotNone(mod.get_gsc_service())
+        from_info.assert_called_once_with(
+            {"type": "service_account", "client_email": "a@b.c"}, scopes=mod.SCOPES
+        )
+        build.assert_called_once()
+
+    def test_gsc_credentials_raw_json_invalid_fails_fast(self):
+        """Malformed GSC_CREDENTIALS must raise a message naming the env var."""
+        mod = _load_module({"GSC_CREDENTIALS": "not json"})
+        with self.assertRaises(ValueError) as ctx:
+            mod.get_gsc_service()
+        self.assertIn("GSC_CREDENTIALS", str(ctx.exception))
 
     def test_gsc_credentials_path_expands_tilde(self):
         """GSC_CREDENTIALS_PATH must expand ~ so users can write ~/creds.json."""
