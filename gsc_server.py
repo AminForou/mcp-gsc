@@ -1583,6 +1583,13 @@ async def get_advanced_search_analytics(
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error retrieving advanced search analytics: {str(e)}")
 
+COMPARE_ROW_LIMIT = 25000  # Search Analytics API maximum per request
+
+
+def _round_or_none(value, digits):
+    return round(value, digits) if value is not None else None
+
+
 @mcp.tool()
 async def compare_search_periods(
     site_url: str,
@@ -1604,6 +1611,12 @@ async def compare_search_periods(
     Period 1 and the previous period as Period 2. Percentages are null when the
     Period 2 baseline is zero.
 
+    Each item has a status: "both", "new" (only in Period 1) or "lost" (only in
+    Period 2). Positions are null for the period an item is missing from, and so is
+    position_diff. Each period is read up to 25,000 rows; rows_capped says whether
+    it hit that limit, and items whose change is unknown because of it are counted
+    in beyond_row_limit_items instead of being ranked.
+
     Args:
         site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
                   "sc-domain:example.com"). Domain properties cover all subdomains — use the
@@ -1621,26 +1634,18 @@ async def compare_search_periods(
         # Parse dimensions
         dimension_list = [d.strip() for d in dimensions.split(",")]
         
-        # Build requests for both periods
-        period1_request = {
-            "startDate": period1_start,
-            "endDate": period1_end,
-            "dimensions": dimension_list,
-            "rowLimit": 1000,  # Get more to ensure we can match items between periods
-            "dataState": DATA_STATE
-        }
-        
-        period2_request = {
-            "startDate": period2_start,
-            "endDate": period2_end,
-            "dimensions": dimension_list,
-            "rowLimit": 1000,
-            "dataState": DATA_STATE
-        }
-        
+        def period_request(start, end):
+            return {
+                "startDate": start,
+                "endDate": end,
+                "dimensions": dimension_list,
+                "rowLimit": COMPARE_ROW_LIMIT,
+                "dataState": DATA_STATE,
+            }
+
         period1_response, period2_response, settled = await asyncio.gather(
-            _execute(service.searchanalytics().query(siteUrl=site_url, body=period1_request)),
-            _execute(service.searchanalytics().query(siteUrl=site_url, body=period2_request)),
+            _execute(service.searchanalytics().query(siteUrl=site_url, body=period_request(period1_start, period1_end))),
+            _execute(service.searchanalytics().query(siteUrl=site_url, body=period_request(period2_start, period2_end))),
             _settled_through(service, site_url),
         )
         
@@ -1649,18 +1654,28 @@ async def compare_search_periods(
         
         if not period1_rows and not period2_rows:
             return f"No data found for either period for {site_url}."
-        
-        # Create dictionaries for easy lookup
+
+        # A period that hit the row cap was cut off: a key missing from it may
+        # still have traffic there, so it cannot be scored as a gain or loss.
+        period1_capped = len(period1_rows) >= COMPARE_ROW_LIMIT
+        period2_capped = len(period2_rows) >= COMPARE_ROW_LIMIT
+
         period1_data = {tuple(row.get("keys", [])): row for row in period1_rows}
         period2_data = {tuple(row.get("keys", [])): row for row in period2_rows}
         
-        # Find common keys and calculate differences
         all_keys = set(period1_data.keys()) | set(period2_data.keys())
         comparison_data = []
+        beyond_row_limit = 0
+        missing = {"clicks": 0, "impressions": 0, "ctr": 0, "position": None}
         
         for key in all_keys:
-            p1_row = period1_data.get(key, {"clicks": 0, "impressions": 0, "ctr": 0, "position": 0})
-            p2_row = period2_data.get(key, {"clicks": 0, "impressions": 0, "ctr": 0, "position": 0})
+            in_p1, in_p2 = key in period1_data, key in period2_data
+            if (not in_p1 and period1_capped) or (not in_p2 and period2_capped):
+                beyond_row_limit += 1
+                continue
+            status = "both" if in_p1 and in_p2 else ("new" if in_p1 else "lost")
+            p1_row = period1_data.get(key, missing)
+            p2_row = period2_data.get(key, missing)
             
             # Differences are Period 1 relative to Period 2, with Period 2 as the
             # baseline. A positive value always means Period 1 outperformed Period 2
@@ -1672,10 +1687,13 @@ async def compare_search_periods(
             imp_pct = (imp_diff / p2_row.get("impressions", 1)) * 100 if p2_row.get("impressions", 0) > 0 else float('inf')
             
             ctr_diff = p1_row.get("ctr", 0) - p2_row.get("ctr", 0)
-            pos_diff = p2_row.get("position", 0) - p1_row.get("position", 0)  # lower position is better, so positive = Period 1 improved
+            p1_pos, p2_pos = p1_row.get("position"), p2_row.get("position")
+            # A key with no rows in one period has no position there, not position 0.
+            pos_diff = p2_pos - p1_pos if p1_pos is not None and p2_pos is not None else None
             
             comparison_data.append({
                 "key": key,
+                "status": status,
                 "p1_clicks": p1_row.get("clicks", 0),
                 "p2_clicks": p2_row.get("clicks", 0),
                 "click_diff": click_diff,
@@ -1687,8 +1705,8 @@ async def compare_search_periods(
                 "p1_ctr": p1_row.get("ctr", 0),
                 "p2_ctr": p2_row.get("ctr", 0),
                 "ctr_diff": ctr_diff,
-                "p1_position": p1_row.get("position", 0),
-                "p2_position": p2_row.get("position", 0),
+                "p1_position": p1_pos,
+                "p2_position": p2_pos,
                 "pos_diff": pos_diff
             })
         
@@ -1701,6 +1719,7 @@ async def compare_search_periods(
             imp_pct = item["imp_pct"] if item["imp_pct"] != float("inf") else None
             serialisable.append({
                 "key": list(item["key"]),
+                "status": item["status"],
                 "p1_clicks": item["p1_clicks"],
                 "p2_clicks": item["p2_clicks"],
                 "click_diff": item["click_diff"],
@@ -1712,9 +1731,9 @@ async def compare_search_periods(
                 "p1_ctr": round(item["p1_ctr"], 4),
                 "p2_ctr": round(item["p2_ctr"], 4),
                 "ctr_diff": round(item["ctr_diff"], 4),
-                "p1_position": round(item["p1_position"], 1),
-                "p2_position": round(item["p2_position"], 1),
-                "position_diff": round(item["pos_diff"], 1),
+                "p1_position": _round_or_none(item["p1_position"], 1),
+                "p2_position": _round_or_none(item["p2_position"], 1),
+                "position_diff": _round_or_none(item["pos_diff"], 1),
             })
 
         period1_freshness = _freshness(settled, DATA_STATE, period1_end)
@@ -1729,14 +1748,23 @@ async def compare_search_periods(
                 f"so its clicks and impressions are understated relative to the other period. "
                 f"End both periods on or before {settled} for a like-for-like comparison."
             )
+        if beyond_row_limit:
+            warnings.append(
+                f"{beyond_row_limit} items appear in only one period while the other period hit "
+                f"the {COMPARE_ROW_LIMIT:,}-row API limit, so their change is unknown. They are "
+                f"left out of the ranking. Narrow the date range or add a filter to include them."
+            )
 
         return json.dumps({
             "site_url": site_url,
-            "period1": {"start": period1_start, "end": period1_end, "freshness": period1_freshness},
-            "period2": {"start": period2_start, "end": period2_end, "freshness": period2_freshness},
+            "period1": {"start": period1_start, "end": period1_end, "rows_capped": period1_capped,
+                        "freshness": period1_freshness},
+            "period2": {"start": period2_start, "end": period2_end, "rows_capped": period2_capped,
+                        "freshness": period2_freshness},
             "warnings": warnings,
             "dimensions": dimension_list,
             "total_items": len(comparison_data),
+            "beyond_row_limit_items": beyond_row_limit,
             "showing": len(serialisable),
             "comparison": serialisable,
         })

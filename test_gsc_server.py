@@ -958,6 +958,64 @@ class TestCompareSearchPeriods(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(item["click_pct"])
         self.assertIsNone(item["imp_pct"])
 
+    async def _compare_all(self, mod, p1_rows, p2_rows):
+        bodies = []
+
+        def route(body):
+            bodies.append(body)
+            return {"2026-04-01": {"rows": p1_rows}, "2026-03-01": {"rows": p2_rows}}[body["startDate"]]
+
+        with patch("gsc_server.get_gsc_service", return_value=_routed_service(route)):
+            result = await mod.compare_search_periods(
+                "https://example.com/", "2026-04-01", "2026-04-28", "2026-03-01", "2026-03-28",
+            )
+        return json.loads(result), bodies
+
+    def _row(self, key, clicks, position=5.0):
+        return {"keys": [key], "clicks": clicks, "impressions": clicks * 10, "ctr": 0.1, "position": position}
+
+    async def test_missing_side_has_null_position_not_zero(self):
+        # Issue #79: a placeholder position of 0 produced position_diff = -position.
+        mod = _load_module()
+        data, _ = await self._compare_all(
+            mod, [self._row("new-q", 10, 7.0)], [self._row("lost-q", 30, 4.0)],
+        )
+        by_key = {item["key"][0]: item for item in data["comparison"]}
+        self.assertEqual(by_key["new-q"]["status"], "new")
+        self.assertEqual(by_key["new-q"]["p1_position"], 7.0)
+        self.assertIsNone(by_key["new-q"]["p2_position"])
+        self.assertIsNone(by_key["new-q"]["position_diff"])
+        self.assertEqual(by_key["lost-q"]["status"], "lost")
+        self.assertIsNone(by_key["lost-q"]["p1_position"])
+        self.assertIsNone(by_key["lost-q"]["position_diff"])
+        self.assertEqual(by_key["lost-q"]["click_diff"], -30)
+
+    async def test_requests_full_row_limit(self):
+        mod = _load_module()
+        data, bodies = await self._compare_all(mod, [self._row("q", 1)], [self._row("q", 1)])
+        period_bodies = [b for b in bodies if not _is_freshness_query(b)]
+        self.assertEqual({b["rowLimit"] for b in period_bodies}, {25000})
+        self.assertFalse(data["period1"]["rows_capped"])
+        self.assertFalse(data["period2"]["rows_capped"])
+        self.assertEqual(data["comparison"][0]["status"], "both")
+
+    async def test_key_missing_from_capped_period_is_not_ranked(self):
+        # Issue #76: with period 2 cut off at the row limit, "tail" has unknown period 2
+        # traffic, so it must not be ranked as a +500 gain.
+        mod = _load_module()
+        p1 = [self._row("a", 100), self._row("tail", 500)]
+        p2 = [self._row("a", 90), self._row("b", 80), self._row("c", 70)]
+        with patch.object(mod, "COMPARE_ROW_LIMIT", 3):
+            data, _ = await self._compare_all(mod, p1, p2)
+        self.assertFalse(data["period1"]["rows_capped"])
+        self.assertTrue(data["period2"]["rows_capped"])
+        keys = [item["key"][0] for item in data["comparison"]]
+        self.assertNotIn("tail", keys)
+        # "b" and "c" are missing from period 1, which was not capped, so they are real losses.
+        self.assertEqual(sorted(keys), ["a", "b", "c"])
+        self.assertEqual(data["beyond_row_limit_items"], 1)
+        self.assertTrue(any("row API limit" in w for w in data["warnings"]))
+
 
 # ---------------------------------------------------------------------------
 # TestGetSearchByPageQuery
