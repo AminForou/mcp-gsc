@@ -78,6 +78,11 @@ GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT = OAUTH_CLIENT_SECRETS_FILE is not None
 if not OAUTH_CLIENT_SECRETS_FILE:
     OAUTH_CLIENT_SECRETS_FILE = os.path.join(SCRIPT_DIR, "client_secrets.json")
 
+# Raw OAuth client secrets JSON (alternative to the file path above).
+# Lets hosts that inline file contents at config load time ({file:...} substitution)
+# supply client secrets without a path. Wins when both are set.
+GSC_OAUTH_CLIENT_SECRETS_JSON = os.environ.get("GSC_OAUTH_CLIENT_SECRETS") or None
+
 # Token file path for storing OAuth tokens.
 # Stored in the user config directory so it survives uvx updates (which replace SCRIPT_DIR).
 # Override with GSC_CONFIG_DIR env var for Docker/power users.
@@ -168,7 +173,7 @@ def get_gsc_service():
             f"credentials JSON file — placing the file in your project folder is not "
             f"sufficient because uvx runs the code from an internal cache directory."
         )
-    if GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
+    if GSC_OAUTH_CLIENT_SECRETS_FILE_EXPLICIT and not GSC_OAUTH_CLIENT_SECRETS_JSON and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
         raise FileNotFoundError(
             f"GSC_OAUTH_CLIENT_SECRETS_FILE is set to {_redact(OAUTH_CLIENT_SECRETS_FILE)!r} "
             f"but the file does not exist. "
@@ -213,6 +218,32 @@ def get_gsc_service():
         f"absolute paths."
     )
 
+def _make_oauth_flow():
+    """
+    Build the installed-app OAuth flow from GSC_OAUTH_CLIENT_SECRETS (inline JSON)
+    or from the client secrets file. Inline JSON wins when both are set.
+    """
+    if GSC_OAUTH_CLIENT_SECRETS_JSON:
+        try:
+            return InstalledAppFlow.from_client_config(
+                json.loads(GSC_OAUTH_CLIENT_SECRETS_JSON), SCOPES
+            )
+        except Exception as e:
+            raise ValueError(
+                f"GSC_OAUTH_CLIENT_SECRETS is set but does not contain usable OAuth "
+                f"client secrets JSON: {e}"
+            ) from e
+
+    # Check if client secrets file exists
+    if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
+        raise FileNotFoundError(
+            f"OAuth client secrets file not found. Please place a client_secrets.json file in the script directory "
+            f"or set the GSC_OAUTH_CLIENT_SECRETS_FILE environment variable."
+        )
+
+    return InstalledAppFlow.from_client_secrets_file(OAUTH_CLIENT_SECRETS_FILE, SCOPES)
+
+
 def get_gsc_service_oauth():
     """
     Returns an authorized Search Console service object using OAuth.
@@ -254,15 +285,8 @@ def get_gsc_service_oauth():
         
         # Start new OAuth flow if we don't have valid credentials
         if not creds or not creds.valid:
-            # Check if client secrets file exists
-            if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
-                raise FileNotFoundError(
-                    f"OAuth client secrets file not found. Please place a client_secrets.json file in the script directory "
-                    f"or set the GSC_OAUTH_CLIENT_SECRETS_FILE environment variable."
-                )
-
             # Start OAuth flow — opens a browser window on macOS even from MCP subprocess.
-            flow = InstalledAppFlow.from_client_secrets_file(OAUTH_CLIENT_SECRETS_FILE, SCOPES)
+            flow = _make_oauth_flow()
             creds = flow.run_local_server(port=0)
             
             # Save the credentials for future use
@@ -2254,18 +2278,18 @@ async def reauthenticate() -> str:
         # secrets file or an abandoned browser login never loses a working session.
         token_deleted = os.path.exists(TOKEN_FILE)
 
-        if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
+        if not GSC_OAUTH_CLIENT_SECRETS_JSON and not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
             return _tool_error(
                 "Error: OAuth client secrets file not found. "
                 "Cannot start new authentication flow. "
                 "Please ensure client_secrets.json is present or set the "
-                "GSC_OAUTH_CLIENT_SECRETS_FILE environment variable."
+                "GSC_OAUTH_CLIENT_SECRETS_FILE (or GSC_OAUTH_CLIENT_SECRETS) environment variable."
             )
 
         # Trigger new OAuth flow — opens a browser window on the local machine.
         # run_local_server() works on macOS even from an MCP subprocess because
         # macOS can open browsers via webbrowser.open() regardless of TTY state.
-        flow = InstalledAppFlow.from_client_secrets_file(OAUTH_CLIENT_SECRETS_FILE, SCOPES)
+        flow = _make_oauth_flow()
         creds = flow.run_local_server(port=0)
 
         # Save the new credentials for future use

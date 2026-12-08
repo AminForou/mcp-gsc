@@ -34,6 +34,7 @@ Set `GSC_SKIP_OAUTH=true` to force service account mode and skip OAuth entirely.
 | `GSC_ALLOW_DESTRUCTIVE` | `false` | Set `true` to enable `add_site`, `delete_site`, `delete_sitemap` |
 | `GSC_CREDENTIALS_PATH` | — | Path to service account JSON key file |
 | `GSC_OAUTH_CLIENT_SECRETS_FILE` | `client_secrets.json` | Path to OAuth client secrets file |
+| `GSC_OAUTH_CLIENT_SECRETS` | — | Raw OAuth client secrets JSON (alternative to the file; wins when both are set) |
 | `GSC_SKIP_OAUTH` | `false` | Set `true` to skip OAuth and use service account only |
 
 ## Adding a new tool

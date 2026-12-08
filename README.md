@@ -96,6 +96,8 @@ You need credentials before configuring any client. Pick one method:
 
 On first use, a browser window will open asking you to sign in to your Google account. After that, the token is saved and no browser interaction is needed again.
 
+Clients that inline file contents (`{file:...}`, e.g. OpenCode) pass the same JSON through `GSC_OAUTH_CLIENT_SECRETS` instead of a path.
+
 #### Option B — Service Account (For automation or team use)
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create or select a project
@@ -326,7 +328,8 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. |
+| `GSC_OAUTH_CLIENT_SECRETS` | OAuth only | — | OAuth client secrets JSON, supplied via file substitution: `{file:~/Documents/client_secrets.json}`. Needs client support. |
+| `GSC_OAUTH_CLIENT_SECRETS_FILE` | OAuth only | — | Absolute path to your OAuth client secrets JSON. Always required when using `uvx`. `GSC_OAUTH_CLIENT_SECRETS` wins when both are set. |
 | `GSC_CREDENTIALS_PATH` | Service account only | — | Absolute path to your service account JSON key. Always required when using `uvx`. |
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
@@ -405,6 +408,8 @@ Make sure you are using the **absolute path** to your credentials file — not a
 ~/Documents/client_secrets.json                 ✅
 client_secrets.json                              ❌
 ```
+
+If your client substitutes `{file:...}` with the file contents, pass the JSON through `GSC_OAUTH_CLIENT_SECRETS` instead of `GSC_OAUTH_CLIENT_SECRETS_FILE`.
 
 ### MCP only works in Claude Desktop app, not the website
 
