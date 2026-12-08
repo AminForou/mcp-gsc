@@ -129,6 +129,24 @@ def _redact(value: str, limit: int = 120) -> str:
     return f"{value[:limit]}... ({len(value)} chars)"
 
 
+def _load_credentials_file(cred_path):
+    """Load a credentials JSON file with the scopes the enabled tools need.
+
+    Service account keys keep their usual path. Any other type that google-auth
+    understands (impersonated_service_account from
+    ``gcloud auth application-default login --impersonate-service-account``,
+    authorized_user, external_account) is loaded with load_credentials_from_file,
+    so organizations that block key creation (iam.disableServiceAccountKeyCreation)
+    can still run the server as a service account without a downloadable key.
+    """
+    with open(cred_path) as f:
+        cred_type = json.load(f).get("type")
+    if cred_type == "service_account":
+        return service_account.Credentials.from_service_account_file(cred_path, scopes=SCOPES)
+    creds, _ = google.auth.load_credentials_from_file(cred_path, scopes=SCOPES)
+    return creds
+
+
 def get_gsc_service():
     """
     Returns an authorized Search Console service object.
@@ -171,9 +189,7 @@ def get_gsc_service():
     for cred_path in POSSIBLE_CREDENTIAL_PATHS:
         if cred_path and os.path.exists(cred_path):
             try:
-                creds = service_account.Credentials.from_service_account_file(
-                    cred_path, scopes=SCOPES
-                )
+                creds = _load_credentials_file(cred_path)
                 return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
             except Exception as e:
                 continue  # Try the next path if this one fails
