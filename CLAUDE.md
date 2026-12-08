@@ -31,7 +31,8 @@ Set `GSC_SKIP_OAUTH=true` to force service account mode and skip OAuth entirely.
 | `MCP_HOST` | `127.0.0.1` | Host to bind when `MCP_TRANSPORT=sse` |
 | `MCP_PORT` | `3001` | Port to bind when `MCP_TRANSPORT=sse` |
 | `GSC_DATA_STATE` | `all` | `all` = matches GSC dashboard; `final` = confirmed data only (2–3 day lag) |
-| `GSC_ALLOW_DESTRUCTIVE` | `false` | Set `true` to enable `add_site`, `delete_site`, `delete_sitemap` |
+| `GSC_ALLOW_DESTRUCTIVE` | `false` | Set `true` to enable `add_site`, `delete_site`, `delete_sitemap` (implies `GSC_ALLOW_WRITE`) |
+| `GSC_ALLOW_WRITE` | `false` | Set `true` to enable `submit_sitemap` and request the write scope |
 | `GSC_CREDENTIALS_PATH` | — | Path to service account JSON key file |
 | `GSC_OAUTH_CLIENT_SECRETS_FILE` | `client_secrets.json` | Path to OAuth client secrets file |
 | `GSC_OAUTH_CLIENT_SECRETS` | — | Raw OAuth client secrets JSON (alternative to the file; wins when both are set) |
@@ -71,7 +72,8 @@ async def my_new_tool(site_url: str) -> str:
 
 Tools that change Search Console (add/delete site, submit/delete sitemap) take
 `dry_run: bool = False` and go through `_guarded_write(...)`, which handles the dry-run
-preview, the `GSC_ALLOW_DESTRUCTIVE` guard, and the `writes.log` audit line (next to
+preview, the `GSC_ALLOW_WRITE` / `GSC_ALLOW_DESTRUCTIVE` guard (`requires="write"` or
+`"destructive"`), and the `writes.log` audit line (next to
 `TOKEN_FILE`). Put the real API call in a private `_name()` coroutine and pass it in.
 
 ## Running tests

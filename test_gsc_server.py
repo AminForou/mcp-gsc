@@ -32,6 +32,7 @@ def _load_module(env_overrides: dict | None = None):
         "GSC_SKIP_OAUTH": "true",          # prevent live OAuth attempts by default
         "GSC_DATA_STATE": "all",
         "GSC_ALLOW_DESTRUCTIVE": "false",
+        "GSC_ALLOW_WRITE": "false",
         "GSC_CONFIG_DIR": _TEST_CONFIG_DIR,
         **(env_overrides or {}),
     }
@@ -1071,6 +1072,65 @@ class TestSafetyGuards(unittest.IsolatedAsyncioTestCase):
 
 
 # ---------------------------------------------------------------------------
+# TestAllowWrite (GSC_ALLOW_WRITE, from PR #71)
+# ---------------------------------------------------------------------------
+
+class TestAllowWrite(unittest.IsolatedAsyncioTestCase):
+
+    SITE = "https://example.com/"
+    SITEMAP = "https://example.com/sitemap.xml"
+
+    def test_readonly_scope_by_default(self):
+        mod = _load_module()
+        self.assertEqual(mod.SCOPES, mod.READONLY_SCOPES)
+
+    def test_write_scope_with_allow_write(self):
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
+        self.assertEqual(mod.SCOPES, mod.WRITE_SCOPES)
+        self.assertFalse(mod.ALLOW_DESTRUCTIVE)
+
+    def test_destructive_implies_write(self):
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "true"})
+        self.assertTrue(mod.ALLOW_WRITE)
+        self.assertEqual(mod.SCOPES, mod.WRITE_SCOPES)
+
+    async def test_submit_sitemap_blocked_by_default(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service") as get_service:
+            result = await mod.submit_sitemap(self.SITE, self.SITEMAP)
+        get_service.assert_not_called()
+        self.assertTrue(result.isError)
+        self.assertIn("GSC_ALLOW_WRITE", _text(result))
+        self.assertEqual(_write_log(mod)[-1]["outcome"], "blocked")
+
+    async def test_submit_allowed_but_delete_blocked_with_allow_write(self):
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
+        service = _make_service()
+        service.sitemaps().submit().execute.return_value = {}
+        service.sitemaps().get().execute.return_value = {}
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            submitted = await mod.submit_sitemap(self.SITE, self.SITEMAP)
+        self.assertIn("Successfully submitted", submitted)
+        for result in (
+            await mod.delete_sitemap(self.SITE, self.SITEMAP),
+            await mod.delete_site(self.SITE),
+            await mod.add_site(self.SITE),
+        ):
+            self.assertTrue(result.isError)
+            self.assertIn("Safety", _text(result))
+
+    async def test_dry_run_names_the_missing_flag(self):
+        mod = _load_module()
+        submit = json.loads(await mod.submit_sitemap(self.SITE, self.SITEMAP, dry_run=True))
+        delete = json.loads(await mod.delete_sitemap(self.SITE, self.SITEMAP, dry_run=True))
+        self.assertIn("GSC_ALLOW_WRITE=true", submit["note"])
+        self.assertIn("GSC_ALLOW_DESTRUCTIVE=true", delete["note"])
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
+        submit = json.loads(await mod.submit_sitemap(self.SITE, self.SITEMAP, dry_run=True))
+        self.assertNotIn("requires", submit["note"])
+
+
+# ---------------------------------------------------------------------------
 # TestSafeWrites
 # ---------------------------------------------------------------------------
 
@@ -1123,7 +1183,7 @@ class TestSafeWrites(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(result)["dry_run"])
 
     async def test_writes_are_logged_with_outcome(self):
-        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false", "GSC_ALLOW_WRITE": "true"})
         await mod.delete_site(self.SITE)
         service = _make_service()
         service.sitemaps().submit().execute.side_effect = Exception("quota")
@@ -1147,7 +1207,7 @@ class TestSafeWrites(unittest.IsolatedAsyncioTestCase):
         self.assertIn("time", log[2])
 
     async def test_repeat_submit_within_24h_is_skipped(self):
-        mod = _load_module()
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
         service = _make_service()
         service.sitemaps().submit().execute.return_value = {}
         submit = service.sitemaps().submit()
@@ -1171,7 +1231,7 @@ class TestSafeWrites(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_submit_older_than_24h_is_sent(self):
-        mod = _load_module()
+        mod = _load_module({"GSC_ALLOW_WRITE": "true"})
         old = (datetime.now(mod.timezone.utc) - timedelta(hours=25)).isoformat(timespec="seconds")
         with open(mod.WRITES_LOG, "w") as f:
             f.write(json.dumps({

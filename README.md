@@ -334,6 +334,7 @@ If you see your properties — it's working. If not, ask: **"Call get_capabiliti
 | `GSC_SKIP_OAUTH` | No | `false` | Set to `"true"` to force service account auth and skip OAuth entirely |
 | `GSC_DATA_STATE` | No | `"all"` | `"all"` matches the GSC dashboard. `"final"` returns only confirmed data (2–3 day lag). |
 | `GSC_ALLOW_DESTRUCTIVE` | No | `false` | Set to `"true"` to enable add/delete site and delete sitemap tools |
+| `GSC_ALLOW_WRITE` | No | `false` | Set to `"true"` to enable `submit_sitemap` (requests the write scope) without enabling the add/delete tools. Implied by `GSC_ALLOW_DESTRUCTIVE=true` |
 | `GSC_CREDENTIALS_PATH` file types | — | — | Besides service account keys, accepts any credentials file google-auth can load, e.g. the `impersonated_service_account` file written by `gcloud auth application-default login --impersonate-service-account=SA_EMAIL`. Useful when your organization blocks key creation (`iam.disableServiceAccountKeyCreation`) |
 
 ---
@@ -423,17 +424,27 @@ The MCP server runs locally on your machine. It only works in the **Claude Deskt
 
 ---
 
-## Safety: Destructive Operations
+## Safety: Write and Destructive Operations
 
-By default, `add_site`, `delete_site`, and `delete_sitemap` are disabled. To enable them:
+By default the server is read-only: it requests the `webmasters.readonly` scope and every tool that changes Search Console is disabled.
+
+To submit sitemaps without enabling anything that deletes, set:
+
+```json
+"GSC_ALLOW_WRITE": "true"
+```
+
+To also enable `add_site`, `delete_site`, and `delete_sitemap` (this implies `GSC_ALLOW_WRITE`):
 
 ```json
 "GSC_ALLOW_DESTRUCTIVE": "true"
 ```
 
+Turning either flag on switches the server to the write scope, so you will be asked to sign in again once.
+
 Every tool that changes Search Console (`add_site`, `delete_site`, `submit_sitemap`, `delete_sitemap`, and `manage_sitemaps` submit/delete) also has these safeguards:
 
-- **Dry run:** pass `dry_run: true` to get the exact request (HTTP method and URL) without sending it. It works even when destructive tools are disabled, so the assistant can show you the change before you turn them on.
+- **Dry run:** pass `dry_run: true` to get the exact request (HTTP method and URL) without sending it. It works even when writes are disabled, so the assistant can show you the change before you turn them on.
 - **Write log:** every attempt (sent, dry run, blocked, skipped, or failed) is appended as one JSON line to `writes.log`, in the same folder as `token.json` (`~/Library/Application Support/mcp-gsc/` on macOS, `~/.config/mcp-gsc/` on Linux, `%LOCALAPPDATA%\mcp-gsc\mcp-gsc\` on Windows, or `GSC_CONFIG_DIR`).
 - **No repeat sitemap submits:** submitting the same sitemap again within 24 hours of a successful submit is skipped with a note, since Google recrawls on its own schedule. Pass `force: true` to send it anyway.
 

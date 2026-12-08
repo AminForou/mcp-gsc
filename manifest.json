@@ -27,6 +27,7 @@
       "env": {
         "GSC_OAUTH_CLIENT_SECRETS_FILE": "${user_config.oauth_client_secrets_file}",
         "GSC_CREDENTIALS_PATH": "${user_config.service_account_file}",
+        "GSC_ALLOW_WRITE": "${user_config.allow_write}",
         "GSC_ALLOW_DESTRUCTIVE": "${user_config.allow_destructive}"
       }
     }
@@ -45,6 +46,13 @@
       "description": "A service account JSON key that has been added as a user on your Search Console properties. Used when OAuth is not set up.",
       "required": false,
       "default": ""
+    },
+    "allow_write": {
+      "type": "boolean",
+      "title": "Allow sitemap submits",
+      "description": "Enable submit_sitemap. Requests the Search Console write scope, so you sign in again once. Off by default.",
+      "required": false,
+      "default": false
     },
     "allow_destructive": {
       "type": "boolean",

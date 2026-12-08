@@ -105,6 +105,10 @@ SKIP_OAUTH = os.environ.get("GSC_SKIP_OAUTH", "").lower() in ("true", "1", "yes"
 # Default is false — set GSC_ALLOW_DESTRUCTIVE=true to enable these tools.
 ALLOW_DESTRUCTIVE = os.environ.get("GSC_ALLOW_DESTRUCTIVE", "false").lower() in ("true", "1", "yes")
 
+# Non-destructive writes (submit_sitemap). Lets a deployment submit sitemaps without
+# also enabling add_site/delete_site/delete_sitemap. GSC_ALLOW_DESTRUCTIVE implies it.
+ALLOW_WRITE = ALLOW_DESTRUCTIVE or os.environ.get("GSC_ALLOW_WRITE", "false").lower() in ("true", "1", "yes")
+
 # Data state for search analytics queries.
 # "all"   → includes fresh/unconfirmed data, matches the GSC dashboard (default)
 # "final" → only confirmed data, which lags 2-3 days behind the dashboard
@@ -124,7 +128,7 @@ DATA_STATE = _raw_data_state
 # (see issue #56), so keep this aligned with what the enabled tools really need.
 READONLY_SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
 WRITE_SCOPES = ["https://www.googleapis.com/auth/webmasters"]
-SCOPES = WRITE_SCOPES if ALLOW_DESTRUCTIVE else READONLY_SCOPES
+SCOPES = WRITE_SCOPES if ALLOW_WRITE else READONLY_SCOPES
 
 def _redact(value: str, limit: int = 120) -> str:
     """Shorten a value for error messages, so a mistyped or wrongly substituted
@@ -393,13 +397,16 @@ async def _guarded_write(
     http_method: str,
     path: str,
     run,
-    blocked_message: Optional[str] = None,
+    requires: str,
+    blocked_message: str,
 ):
     """Shared dry-run, safety guard, and audit log for every tool that changes GSC.
 
-    ``blocked_message`` is set for tools gated by GSC_ALLOW_DESTRUCTIVE. ``run`` is a
-    zero-argument coroutine factory that performs the real call.
+    ``requires`` is "write" (GSC_ALLOW_WRITE or GSC_ALLOW_DESTRUCTIVE) or
+    "destructive" (GSC_ALLOW_DESTRUCTIVE only). ``run`` is a zero-argument coroutine
+    factory that performs the real call.
     """
+    allowed = ALLOW_DESTRUCTIVE if requires == "destructive" else ALLOW_WRITE
     if dry_run:
         _log_write(tool, args, "dry_run")
         preview: Dict[str, Any] = {
@@ -408,10 +415,11 @@ async def _guarded_write(
             "request": {"method": http_method, "url": f"{_API_ROOT}/{path}"},
             "note": "No API call was made. Call again with dry_run=false to send this request.",
         }
-        if blocked_message and not ALLOW_DESTRUCTIVE:
-            preview["note"] += " Sending it also requires GSC_ALLOW_DESTRUCTIVE=true."
+        if not allowed:
+            flag = "GSC_ALLOW_DESTRUCTIVE=true" if requires == "destructive" else "GSC_ALLOW_WRITE=true"
+            preview["note"] += f" Sending it also requires {flag}."
         return json.dumps(preview)
-    if blocked_message and not ALLOW_DESTRUCTIVE:
+    if not allowed:
         _log_write(tool, args, "blocked")
         return _tool_error(blocked_message)
     result = await run()
@@ -606,7 +614,7 @@ URL Inspection & Indexing:
 Sitemaps:
   - get_sitemaps: List all sitemaps for a site
   - list_sitemaps_enhanced: Detailed sitemap info including errors and warnings
-  - manage_sitemaps: Submit or delete sitemaps (requires GSC_ALLOW_DESTRUCTIVE=true for delete)
+  - manage_sitemaps: Submit or delete sitemaps (submit requires GSC_ALLOW_WRITE=true; delete requires GSC_ALLOW_DESTRUCTIVE=true; dry_run works without either)
 
 Destructive (disabled by default, set GSC_ALLOW_DESTRUCTIVE=true to enable):
   - add_site: Add a new property to GSC
@@ -666,6 +674,7 @@ async def add_site(site_url: str, dry_run: bool = False) -> str:
     return await _guarded_write(
         "add_site", {"site_url": site_url}, dry_run, "PUT", _site_path(site_url),
         lambda: _add_site(site_url),
+        requires="destructive",
         blocked_message=(
             "Safety: add_site is a destructive operation that modifies your GSC account. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
@@ -735,6 +744,7 @@ async def delete_site(site_url: str, dry_run: bool = False) -> str:
     return await _guarded_write(
         "delete_site", {"site_url": site_url}, dry_run, "DELETE", _site_path(site_url),
         lambda: _delete_site(site_url),
+        requires="destructive",
         blocked_message=(
             "Safety: delete_site permanently removes a property from your GSC account. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
@@ -2102,6 +2112,11 @@ async def submit_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False,
     return await _guarded_write(
         "submit_sitemap", args, dry_run, "PUT", _sitemap_path(site_url, sitemap_url),
         lambda: _submit_sitemap(site_url, sitemap_url),
+        requires="write",
+        blocked_message=(
+            "Safety: submit_sitemap writes to your GSC account and needs the write scope. "
+            "Set GSC_ALLOW_WRITE=true (or GSC_ALLOW_DESTRUCTIVE=true) in your environment to enable it."
+        ),
     )
 
 
@@ -2159,6 +2174,7 @@ async def delete_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False)
         "delete_sitemap", {"site_url": site_url, "sitemap_url": sitemap_url}, dry_run,
         "DELETE", _sitemap_path(site_url, sitemap_url),
         lambda: _delete_sitemap(site_url, sitemap_url),
+        requires="destructive",
         blocked_message=(
             "Safety: delete_sitemap permanently removes a sitemap from GSC. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
