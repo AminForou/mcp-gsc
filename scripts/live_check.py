@@ -1,7 +1,8 @@
 """Live read-only checklist against a real Search Console property over MCP stdio.
 
 Uses your saved OAuth token (or GSC_CREDENTIALS_PATH). Sends no writes: write
-tools are only called with dry_run=true, and GSC_ALLOW_DESTRUCTIVE is forced off.
+tools are only called with dry_run=true, or without it only on versions whose
+write guard blocks the call, and GSC_ALLOW_WRITE / GSC_ALLOW_DESTRUCTIVE are forced off.
 
 Usage:
     python scripts/live_check.py SITE_URL /path/to/mcp-search-console [args...]
@@ -25,7 +26,7 @@ async def run(site: str, server_cmd: str, server_args: list[str]) -> int:
         if not ok:
             failures.append(name)
 
-    env = {**os.environ, "GSC_ALLOW_DESTRUCTIVE": "false"}
+    env = {**os.environ, "GSC_ALLOW_DESTRUCTIVE": "false", "GSC_ALLOW_WRITE": "false"}
     params = StdioServerParameters(command=server_cmd, args=server_args, env=env)
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -88,6 +89,13 @@ async def run(site: str, server_cmd: str, server_args: list[str]) -> int:
             check("compare_search_periods warns that only period 1 is partial",
                   not res.isError and isinstance(data, dict) and len(data.get("warnings", [])) == 1,
                   (data.get("warnings") or ["none"])[0][:160] if isinstance(data, dict) else str(data)[:200])
+            if isinstance(data, dict) and "rows_capped" in data.get("period1", {}):
+                items = data.get("comparison", [])
+                check("  compare reports rows_capped and null positions for one-sided items",
+                      all(i["position_diff"] is None for i in items if i["status"] != "both"),
+                      f"rows_capped={data['period1']['rows_capped']}/{data['period2']['rows_capped']} "
+                      f"statuses={sorted({i['status'] for i in items})} "
+                      f"beyond_row_limit={data.get('beyond_row_limit_items')}")
 
             if top_page:
                 res, data = await call("get_search_by_page_query", {"site_url": site, "page_url": top_page})
@@ -98,6 +106,13 @@ async def run(site: str, server_cmd: str, server_args: list[str]) -> int:
                       if ok else str(data)[:200])
                 res, data = await call("inspect_url_enhanced", {"site_url": site, "page_url": top_page})
                 check("inspect_url_enhanced on the top page", not res.isError, str(data)[:100])
+                outside = "https://not-a-real-site-xyz.com/page"
+                res, data = await call("check_indexing_issues", {"site_url": site, "urls": f"{top_page}\n{outside}"})
+                if isinstance(data, dict) and "inspection_failed" in data.get("summary", {}):
+                    check("check_indexing_issues puts an uninspectable URL in inspection_failed",
+                          data["summary"]["inspection_failed"] == 1
+                          and data["issues"]["inspection_failed"][0].startswith(outside),
+                          json.dumps(data["summary"]))
 
             if "diagnose_traffic_drop" in names:
                 res, data = await call("diagnose_traffic_drop", {"site_url": site, "days": 28})
@@ -121,6 +136,15 @@ async def run(site: str, server_cmd: str, server_args: list[str]) -> int:
                 check(f"{tool} dry run sends nothing",
                       not res.isError and isinstance(data, dict) and data.get("dry_run") is True,
                       str(data)[:160])
+
+            res, caps = await call("get_capabilities", {})
+            if "GSC_ALLOW_WRITE" in str(caps):
+                # Only versions with the write guard: earlier ones would send the submit.
+                res, data = await call("submit_sitemap", {"site_url": site, "sitemap_url": sitemap})
+                check("submit_sitemap without GSC_ALLOW_WRITE is an isError result",
+                      res.isError and "GSC_ALLOW_WRITE" in str(data), str(data)[:120])
+            else:
+                print("SKIP  submit_sitemap write guard (not in this version; not called)")
 
             res, data = await call("get_search_analytics", {"site_url": "sc-domain:not-a-real-site-xyz.com"})
             check("unknown property is an isError result", res.isError, str(data)[:120])
