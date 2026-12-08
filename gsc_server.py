@@ -37,6 +37,7 @@ logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
 # MCP
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 
 mcp = FastMCP("gsc-server")
 
@@ -265,6 +266,24 @@ def _site_not_found_error(site_url: str) -> str:
     return "\n".join(lines)
 
 
+def _tool_error(message: str) -> CallToolResult:
+    """Return a failed tool result that keeps the hand-written message.
+
+    A plain ``return "Error: ..."`` is a successful MCP result (``isError`` false),
+    so clients cannot tell a failure from data. Raising would set ``isError``, but
+    FastMCP prefixes the text with ``Error executing tool <name>:``. Returning
+    ``CallToolResult`` sets the flag and leaves the message unchanged.
+
+    ``structuredContent`` matches the ``{"result": str}`` schema FastMCP builds
+    from a ``-> str`` annotation, so result validation still passes.
+    """
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)],
+        structuredContent={"result": message},
+        isError=True,
+    )
+
+
 async def _execute(request):
     """Run a blocking googleapiclient request off the event loop.
 
@@ -372,9 +391,9 @@ async def list_properties() -> str:
             ],
         })
     except FileNotFoundError as e:
-        return f"Error: {str(e)}"
+        return _tool_error(f"Error: {str(e)}")
     except Exception as e:
-        return f"Error retrieving properties: {str(e)}"
+        return _tool_error(f"Error retrieving properties: {str(e)}")
 
 @mcp.tool()
 async def add_site(site_url: str) -> str:
@@ -385,7 +404,7 @@ async def add_site(site_url: str) -> str:
         site_url: The URL of the site to add (must be exact match e.g. https://example.com, or https://www.example.com, or https://subdomain.example.com/path/, for domain properties use format: sc-domain:example.com)
     """
     if not ALLOW_DESTRUCTIVE:
-        return (
+        return _tool_error(
             "Safety: add_site is a destructive operation that modifies your GSC account. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
         )
@@ -414,28 +433,28 @@ async def add_site(site_url: str) -> str:
             return f"Site {site_url} is already added to Search Console."
         elif error_code == 403:
             if error_reason == 'forbidden':
-                return f"Error: You don't have permission to add this site. Please verify ownership first."
+                return _tool_error(f"Error: You don't have permission to add this site. Please verify ownership first.")
             elif error_reason == 'quotaExceeded':
-                return f"Error: API quota exceeded. Please try again later."
+                return _tool_error(f"Error: API quota exceeded. Please try again later.")
             else:
-                return f"Error: Permission denied. {error_message}"
+                return _tool_error(f"Error: Permission denied. {error_message}")
         elif error_code == 400:
             if error_reason == 'invalidParameter':
-                return f"Error: Invalid site URL format. Please check the URL format and try again."
+                return _tool_error(f"Error: Invalid site URL format. Please check the URL format and try again.")
             else:
-                return f"Error: Bad request. {error_message}"
+                return _tool_error(f"Error: Bad request. {error_message}")
         elif error_code == 401:
-            return f"Error: Unauthorized. Please check your credentials."
+            return _tool_error(f"Error: Unauthorized. Please check your credentials.")
         elif error_code == 429:
-            return f"Error: Too many requests. Please try again later."
+            return _tool_error(f"Error: Too many requests. Please try again later.")
         elif error_code == 500:
-            return f"Error: Internal server error from Google Search Console API. Please try again later."
+            return _tool_error(f"Error: Internal server error from Google Search Console API. Please try again later.")
         elif error_code == 503:
-            return f"Error: Service unavailable. Google Search Console API is currently down. Please try again later."
+            return _tool_error(f"Error: Service unavailable. Google Search Console API is currently down. Please try again later.")
         else:
-            return f"Error adding site (HTTP {error_code}): {error_message}"
+            return _tool_error(f"Error adding site (HTTP {error_code}): {error_message}")
     except Exception as e:
-        return f"Error adding site: {str(e)}"
+        return _tool_error(f"Error adding site: {str(e)}")
 
 @mcp.tool()
 async def delete_site(site_url: str) -> str:
@@ -446,7 +465,7 @@ async def delete_site(site_url: str) -> str:
         site_url: The URL of the site to remove (must be exact match e.g. https://example.com, or https://www.example.com, or https://subdomain.example.com/path/, for domain properties use format: sc-domain:example.com)
     """
     if not ALLOW_DESTRUCTIVE:
-        return (
+        return _tool_error(
             "Safety: delete_site permanently removes a property from your GSC account. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
         )
@@ -465,31 +484,31 @@ async def delete_site(site_url: str) -> str:
         error_reason = error_details.get('errors', [{}])[0].get('reason', '')
         
         if error_code == 404:
-            return f"Site {site_url} was not found in Search Console."
+            return _tool_error(f"Site {site_url} was not found in Search Console.")
         elif error_code == 403:
             if error_reason == 'forbidden':
-                return f"Error: You don't have permission to remove this site."
+                return _tool_error(f"Error: You don't have permission to remove this site.")
             elif error_reason == 'quotaExceeded':
-                return f"Error: API quota exceeded. Please try again later."
+                return _tool_error(f"Error: API quota exceeded. Please try again later.")
             else:
-                return f"Error: Permission denied. {error_message}"
+                return _tool_error(f"Error: Permission denied. {error_message}")
         elif error_code == 400:
             if error_reason == 'invalidParameter':
-                return f"Error: Invalid site URL format. Please check the URL format and try again."
+                return _tool_error(f"Error: Invalid site URL format. Please check the URL format and try again.")
             else:
-                return f"Error: Bad request. {error_message}"
+                return _tool_error(f"Error: Bad request. {error_message}")
         elif error_code == 401:
-            return f"Error: Unauthorized. Please check your credentials."
+            return _tool_error(f"Error: Unauthorized. Please check your credentials.")
         elif error_code == 429:
-            return f"Error: Too many requests. Please try again later."
+            return _tool_error(f"Error: Too many requests. Please try again later.")
         elif error_code == 500:
-            return f"Error: Internal server error from Google Search Console API. Please try again later."
+            return _tool_error(f"Error: Internal server error from Google Search Console API. Please try again later.")
         elif error_code == 503:
-            return f"Error: Service unavailable. Google Search Console API is currently down. Please try again later."
+            return _tool_error(f"Error: Service unavailable. Google Search Console API is currently down. Please try again later.")
         else:
-            return f"Error removing site (HTTP {error_code}): {error_message}"
+            return _tool_error(f"Error removing site (HTTP {error_code}): {error_message}")
     except Exception as e:
-        return f"Error removing site: {str(e)}"
+        return _tool_error(f"Error removing site: {str(e)}")
 
 @mcp.tool()
 async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = "query", row_limit: int = 20) -> str:
@@ -556,8 +575,8 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving search analytics: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving search analytics: {str(e)}")
 
 @mcp.tool()
 async def get_site_details(site_url: str) -> str:
@@ -597,7 +616,7 @@ async def get_site_details(site_url: str) -> str:
 
         return json.dumps(result)
     except Exception as e:
-        return f"Error retrieving site details: {str(e)}"
+        return _tool_error(f"Error retrieving site details: {str(e)}")
 
 @mcp.tool()
 async def get_sitemaps(site_url: str) -> str:
@@ -660,8 +679,8 @@ async def get_sitemaps(site_url: str) -> str:
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving sitemaps: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving sitemaps: {str(e)}")
 
 def _rich_results_summary(inspection: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Shape the richResultsResult of a URL inspection into a reportable summary.
@@ -753,8 +772,8 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error inspecting URL: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error inspecting URL: {str(e)}")
 
 # Max URLs inspected concurrently in batch_url_inspection. The URL Inspection API
 # allows 600 queries/minute per site, so 10 in-flight is comfortably within limits.
@@ -826,10 +845,10 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
         url_list = [url.strip() for url in urls.split('\n') if url.strip()]
 
         if not url_list:
-            return "No URLs provided for inspection."
+            return _tool_error("No URLs provided for inspection.")
 
         if len(url_list) > 10:
-            return f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues."
+            return _tool_error(f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues.")
 
         # Inspect concurrently. The URL Inspection API is slow (especially on
         # sc-domain:* properties); running 10 URLs sequentially blew past the MCP
@@ -851,7 +870,7 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
         })
 
     except Exception as e:
-        return f"Error performing batch inspection: {str(e)}"
+        return _tool_error(f"Error performing batch inspection: {str(e)}")
 
 def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Optional[str]]:
     """Inspect one URL and classify it into indexing-issue buckets.
@@ -926,10 +945,10 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
         url_list = [url.strip() for url in urls.split('\n') if url.strip()]
 
         if not url_list:
-            return "No URLs provided for inspection."
+            return _tool_error("No URLs provided for inspection.")
 
         if len(url_list) > 10:
-            return f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues."
+            return _tool_error(f"Too many URLs provided ({len(url_list)}). Please limit to 10 URLs per batch to avoid API quota issues.")
 
         # Inspect concurrently — same reasoning as batch_url_inspection (#31): the
         # sequential loop timed out on sc-domain:* properties near the 10-URL cap.
@@ -975,7 +994,7 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
         })
 
     except Exception as e:
-        return f"Error checking indexing issues: {str(e)}"
+        return _tool_error(f"Error checking indexing issues: {str(e)}")
 
 @mcp.tool()
 async def get_performance_overview(site_url: str, days: int = 28) -> str:
@@ -1052,8 +1071,8 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving performance overview: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving performance overview: {str(e)}")
 
 @mcp.tool()
 async def get_advanced_search_analytics(
@@ -1112,7 +1131,7 @@ async def get_advanced_search_analytics(
         # Resolve and validate data_state (per-call override or fall back to global setting)
         resolved_data_state = (data_state or DATA_STATE).lower().strip()
         if resolved_data_state not in ("all", "final"):
-            return (
+            return _tool_error(
                 f"Invalid data_state value '{data_state}'. "
                 "Accepted values are 'all' (matches GSC dashboard) or 'final' (2-3 day lag)."
             )
@@ -1142,12 +1161,12 @@ async def get_advanced_search_analytics(
             try:
                 filter_list = json.loads(filters)
             except json.JSONDecodeError:
-                return "Invalid filters JSON. Please provide a valid JSON array of filter objects."
+                return _tool_error("Invalid filters JSON. Please provide a valid JSON array of filter objects.")
             if not isinstance(filter_list, list) or len(filter_list) == 0:
-                return "Invalid filters value. Expected a non-empty JSON array of filter objects."
+                return _tool_error("Invalid filters value. Expected a non-empty JSON array of filter objects.")
             for f in filter_list:
                 if not all(k in f for k in ("dimension", "operator", "expression")):
-                    return (
+                    return _tool_error(
                         "Each filter object must have 'dimension', 'operator', and 'expression' keys. "
                         f"Invalid filter: {f}"
                     )
@@ -1217,8 +1236,8 @@ async def get_advanced_search_analytics(
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving advanced search analytics: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving advanced search analytics: {str(e)}")
 
 @mcp.tool()
 async def compare_search_periods(
@@ -1363,8 +1382,8 @@ async def compare_search_periods(
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error comparing search periods: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error comparing search periods: {str(e)}")
 
 @mcp.tool()
 async def get_search_by_page_query(
@@ -1447,7 +1466,7 @@ async def get_search_by_page_query(
             "rows": rows,
         })
     except Exception as e:
-        return f"Error retrieving page query data: {str(e)}"
+        return _tool_error(f"Error retrieving page query data: {str(e)}")
 
 @mcp.tool()
 async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None) -> str:
@@ -1514,8 +1533,8 @@ async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None
         })
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error retrieving sitemaps: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving sitemaps: {str(e)}")
 
 @mcp.tool()
 async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
@@ -1568,7 +1587,7 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
             "is_index": is_index,
         })
     except Exception as e:
-        return f"Error retrieving sitemap details: {str(e)}"
+        return _tool_error(f"Error retrieving sitemap details: {str(e)}")
 
 @mcp.tool()
 async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
@@ -1615,7 +1634,7 @@ async def submit_sitemap(site_url: str, sitemap_url: str) -> str:
             return f"Successfully submitted sitemap: {sitemap_url}\n\nGoogle will queue it for processing."
     
     except Exception as e:
-        return f"Error submitting sitemap: {str(e)}"
+        return _tool_error(f"Error submitting sitemap: {str(e)}")
 
 @mcp.tool()
 async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
@@ -1629,7 +1648,7 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
         sitemap_url: The full URL of the sitemap to delete
     """
     if not ALLOW_DESTRUCTIVE:
-        return (
+        return _tool_error(
             "Safety: delete_sitemap permanently removes a sitemap from GSC. "
             "Set GSC_ALLOW_DESTRUCTIVE=true in your environment to enable add/delete tools."
         )
@@ -1641,7 +1660,7 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
             await _execute(service.sitemaps().get(siteUrl=site_url, feedpath=sitemap_url))
         except Exception as e:
             if "404" in str(e):
-                return f"Sitemap not found: {sitemap_url}. It may have already been deleted or was never submitted."
+                return _tool_error(f"Sitemap not found: {sitemap_url}. It may have already been deleted or was never submitted.")
             else:
                 raise e
         
@@ -1651,7 +1670,7 @@ async def delete_sitemap(site_url: str, sitemap_url: str) -> str:
         return f"Successfully deleted sitemap: {sitemap_url}\n\nNote: This only removes the sitemap from Search Console. Any URLs already indexed will remain in Google's index."
     
     except Exception as e:
-        return f"Error deleting sitemap: {str(e)}"
+        return _tool_error(f"Error deleting sitemap: {str(e)}")
 
 @mcp.tool()
 async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = None, sitemap_index: str | None = None) -> str:
@@ -1672,10 +1691,10 @@ async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = 
         valid_actions = ["list", "details", "submit", "delete"]
         
         if action not in valid_actions:
-            return f"Invalid action: {action}. Please use one of: {', '.join(valid_actions)}"
+            return _tool_error(f"Invalid action: {action}. Please use one of: {', '.join(valid_actions)}")
         
         if action in ["details", "submit", "delete"] and not sitemap_url:
-            return f"The {action} action requires a sitemap_url parameter."
+            return _tool_error(f"The {action} action requires a sitemap_url parameter.")
         
         # Perform the requested action
         if action == "list":
@@ -1688,7 +1707,7 @@ async def manage_sitemaps(site_url: str, action: str, sitemap_url: str | None = 
             return await delete_sitemap(site_url, sitemap_url)
     
     except Exception as e:
-        return f"Error managing sitemaps: {str(e)}"
+        return _tool_error(f"Error managing sitemaps: {str(e)}")
 
 @mcp.tool()
 async def get_creator_info() -> str:
@@ -1727,20 +1746,16 @@ Amin combines technical SEO knowledge with programming skills to create innovati
 async def reauthenticate() -> str:
     """
     Perform a logout and new login sequence.
-    Deletes the current OAuth token file and triggers the browser authentication flow.
+    Triggers the browser authentication flow and replaces the current OAuth token file.
     Useful when you need to switch to a different Google account.
     """
     try:
-        # Delete existing token to force re-authentication
-        if os.path.exists(TOKEN_FILE):
-            os.remove(TOKEN_FILE)
-            token_deleted = True
-        else:
-            token_deleted = False
+        # The old token is only replaced once the new flow succeeds, so a missing
+        # secrets file or an abandoned browser login never loses a working session.
+        token_deleted = os.path.exists(TOKEN_FILE)
 
-        # Check if OAuth client secrets file exists
         if not os.path.exists(OAUTH_CLIENT_SECRETS_FILE):
-            return (
+            return _tool_error(
                 "Error: OAuth client secrets file not found. "
                 "Cannot start new authentication flow. "
                 "Please ensure client_secrets.json is present or set the "
@@ -1763,7 +1778,7 @@ async def reauthenticate() -> str:
         return msg
 
     except Exception as e:
-        return f"Error during reauthentication: {str(e)}"
+        return _tool_error(f"Error during reauthentication: {str(e)}")
 
 
 def main():

@@ -21,12 +21,18 @@ from unittest.mock import MagicMock, patch, PropertyMock
 # Helpers to reload the module with a clean environment each test
 # ---------------------------------------------------------------------------
 
+# Keeps TOKEN_FILE out of the developer's real config dir, where a test that
+# reaches reauthenticate() or a token write would touch a real login.
+_TEST_CONFIG_DIR = tempfile.mkdtemp(prefix="mcp-gsc-test-")
+
+
 def _load_module(env_overrides: dict | None = None):
     """Import gsc_server with a fresh environment."""
     env = {
         "GSC_SKIP_OAUTH": "true",          # prevent live OAuth attempts by default
         "GSC_DATA_STATE": "all",
         "GSC_ALLOW_DESTRUCTIVE": "false",
+        "GSC_CONFIG_DIR": _TEST_CONFIG_DIR,
         **(env_overrides or {}),
     }
     with patch.dict(os.environ, env, clear=False):
@@ -34,6 +40,13 @@ def _load_module(env_overrides: dict | None = None):
             del sys.modules["gsc_server"]
         import gsc_server as mod
     return mod
+
+
+def _text(result) -> str:
+    """Text of a tool result, whether it is a plain string or a failed CallToolResult."""
+    if isinstance(result, str):
+        return result
+    return result.content[0].text
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +276,8 @@ class TestListProperties(unittest.IsolatedAsyncioTestCase):
         mod = _load_module()
         with patch("gsc_server.get_gsc_service", side_effect=Exception("API error")):
             result = await mod.list_properties()
-        self.assertIn("Error", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Error", _text(result))
 
     async def test_surfaces_real_auth_error_not_hardcoded_message(self):
         """When auth fails with a FileNotFoundError, list_properties must surface the
@@ -278,8 +292,9 @@ class TestListProperties(unittest.IsolatedAsyncioTestCase):
         )
         with patch("gsc_server.get_gsc_service", side_effect=real_error):
             result = await mod.list_properties()
-        self.assertIn("OAuth token is missing", result)
-        self.assertNotIn("1. Create a service account in Google Cloud Console", result)
+        self.assertTrue(result.isError)
+        self.assertIn("OAuth token is missing", _text(result))
+        self.assertNotIn("1. Create a service account in Google Cloud Console", _text(result))
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +350,8 @@ class TestGetSearchAnalytics(unittest.IsolatedAsyncioTestCase):
         mod = _load_module()
         with patch("gsc_server.get_gsc_service", side_effect=Exception("404")):
             result = await mod.get_search_analytics("https://example.com/")
-        self.assertIn("not found", result.lower())
+        self.assertTrue(result.isError)
+        self.assertIn("not found", _text(result).lower())
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +377,8 @@ class TestGetSiteDetails(unittest.IsolatedAsyncioTestCase):
         mod = _load_module()
         with patch("gsc_server.get_gsc_service", side_effect=Exception("404")):
             result = await mod.get_site_details("https://example.com/")
-        self.assertIn("Error", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Error", _text(result))
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +554,8 @@ class TestBatchUrlInspection(unittest.IsolatedAsyncioTestCase):
         with patch("gsc_server.get_gsc_service", return_value=_make_service()):
             urls = "\n".join([f"https://example.com/{i}/" for i in range(11)])
             result = await mod.batch_url_inspection("https://example.com/", urls)
-        self.assertIn("Too many URLs", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Too many URLs", _text(result))
 
     async def test_processes_all_urls_in_input_order(self):
         # URLs are inspected concurrently (#31); results must still come back in the
@@ -659,7 +677,10 @@ class TestGetAdvancedSearchAnalytics(unittest.IsolatedAsyncioTestCase):
                     result = await mod.get_advanced_search_analytics(
                         "sc-domain:example.com", row_limit=30000, start_row=17
                     )
-                body = service.searchanalytics().query.call_args.kwargs["body"]
+                body = next(
+                    c.kwargs["body"] for c in service.searchanalytics().query.call_args_list
+                    if "dimensions" in c.kwargs.get("body", {})
+                )
                 self.assertEqual(body["rowLimit"], 25000)
                 pagination = json.loads(result)["pagination"]
                 self.assertEqual(pagination["row_count"], returned_count)
@@ -689,7 +710,8 @@ class TestGetAdvancedSearchAnalytics(unittest.IsolatedAsyncioTestCase):
             result = await mod.get_advanced_search_analytics(
                 "https://example.com/", filters="not valid json"
             )
-        self.assertIn("Invalid filters", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Invalid filters", _text(result))
 
     async def test_pagination_info_included(self):
         mod = _load_module()
@@ -921,17 +943,20 @@ class TestSafetyGuards(unittest.IsolatedAsyncioTestCase):
     async def test_add_site_blocked_by_default(self):
         mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
         result = await mod.add_site("https://newsite.com/")
-        self.assertIn("Safety", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Safety", _text(result))
 
     async def test_delete_site_blocked_by_default(self):
         mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
         result = await mod.delete_site("https://newsite.com/")
-        self.assertIn("Safety", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Safety", _text(result))
 
     async def test_delete_sitemap_blocked_by_default(self):
         mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "false"})
         result = await mod.delete_sitemap("https://example.com/", "https://example.com/sitemap.xml")
-        self.assertIn("Safety", result)
+        self.assertTrue(result.isError)
+        self.assertIn("Safety", _text(result))
 
     async def test_add_site_allowed_when_flag_set(self):
         mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "true"})
@@ -990,10 +1015,34 @@ class TestReauthenticate(unittest.IsolatedAsyncioTestCase):
 
     async def test_returns_error_when_no_secrets_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
+            token_path = os.path.join(tmpdir, "token.json")
+            with open(token_path, "w") as f:
+                f.write('{"token": "keep-me"}')
             mod = _load_module()
-            with patch.object(mod, "OAUTH_CLIENT_SECRETS_FILE", os.path.join(tmpdir, "no_secrets.json")):
+            with patch.object(mod, "TOKEN_FILE", token_path), \
+                 patch.object(mod, "OAUTH_CLIENT_SECRETS_FILE", os.path.join(tmpdir, "no_secrets.json")):
                 result = await mod.reauthenticate()
-        self.assertIn("Error", result)
+            self.assertTrue(result.isError)
+            self.assertIn("Error", _text(result))
+            self.assertTrue(os.path.exists(token_path), "A failed reauthenticate must keep the working token")
+
+    async def test_abandoned_login_keeps_token(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            token_path = os.path.join(tmpdir, "token.json")
+            secrets_path = os.path.join(tmpdir, "client_secrets.json")
+            for path in (token_path, secrets_path):
+                with open(path, "w") as f:
+                    f.write("{}")
+            mod = _load_module()
+            with patch.object(mod, "TOKEN_FILE", token_path), \
+                 patch.object(mod, "OAUTH_CLIENT_SECRETS_FILE", secrets_path), \
+                 patch("gsc_server.InstalledAppFlow") as mock_flow_cls:
+                mock_flow_cls.from_client_secrets_file.return_value.run_local_server.side_effect = (
+                    RuntimeError("browser closed")
+                )
+                result = await mod.reauthenticate()
+            self.assertTrue(result.isError)
+            self.assertTrue(os.path.exists(token_path))
 
 
 # ---------------------------------------------------------------------------
@@ -1083,6 +1132,31 @@ class TestEventLoopNotBlocked(unittest.IsolatedAsyncioTestCase):
             f"two concurrent calls took {elapsed:.2f}s; serialised would be "
             f"~{serialised:.2f}s, so the event loop is being blocked",
         )
+
+
+class TestToolErrorFlag(unittest.IsolatedAsyncioTestCase):
+    """Failures must set isError and keep the hand-written message (#53)."""
+
+    async def test_call_tool_marks_failure_without_sdk_prefix(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", side_effect=Exception("API error")):
+            result = await mod.mcp.call_tool("list_properties", {})
+        self.assertTrue(result.isError)
+        text = result.content[0].text
+        self.assertEqual(text, "Error retrieving properties: API error")
+        self.assertNotIn("Error executing tool", text)
+        self.assertEqual(result.structuredContent["result"], text)
+
+    async def test_empty_property_list_stays_a_success(self):
+        mod = _load_module()
+        service = _make_service()
+        service.sites().list().execute.return_value = {}
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            direct = await mod.list_properties()
+            via_mcp = await mod.mcp.call_tool("list_properties", {})
+        self.assertIsInstance(direct, str)
+        self.assertIn("No Search Console properties", direct)
+        self.assertFalse(getattr(via_mcp, "isError", False))
 
 
 if __name__ == "__main__":

@@ -9,12 +9,9 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 ## What's New
 
-### [0.4.2] — November 2026
-- **Read-only OAuth tokens work again, and a failed refresh no longer deletes your token** — the server now requests only the scope it needs (read-only by default, write only when `GSC_ALLOW_DESTRUCTIVE=true`) and loads existing tokens with their granted scope, so a `webmasters.readonly` token refreshes instead of being rejected. A transient refresh failure keeps your token file instead of silently deleting it. Thanks [@christian-fastcorp](https://github.com/christian-fastcorp). (#56)
-- **Tools no longer block the event loop** — blocking Search Console API calls now run in a worker thread, so a slow request no longer stalls every other in-flight tool call. Thanks [@kuldiph](https://github.com/kuldiph). (#52)
-- **`get_advanced_search_analytics` pagination fixed when capped** — requesting more than 25,000 rows no longer drops the next page; `has_more`/`next_start_row` use the effective (capped) limit. Thanks [@dajiaohuang](https://github.com/dajiaohuang). (#62)
-- **Optional tool arguments accept an explicit `null`** — nine `str | None` parameters now validate when a client sends the advertised `null` default. Thanks [@vishalhabib99](https://github.com/vishalhabib99). (#58)
-- **Raised the `mcp[cli]` floor to `>=1.27.2`** (kept the `<2.0.0` cap) to clear four published SDK advisories. Thanks [@prateekparshwa](https://github.com/prateekparshwa). (#40)
+### [0.4.3] — December 2026
+- **Failures are now real MCP errors.** When a tool fails (API error, unknown property, bad argument, blocked destructive action), the result sets `isError`, so clients and agents can tell a failure from data. The message text is unchanged. Empty results such as "no rows" are still normal results. If your own tooling matched on the text `"Error"`, check `isError` instead. Thanks [@kuldiph](https://github.com/kuldiph). (#53)
+- **`reauthenticate` no longer loses your login on failure.** The old token is replaced only after the new browser sign-in succeeds, so a missing client secrets file or a closed browser tab keeps your current session.
 
 See the full version history in the [Changelog](#changelog) below.
 
@@ -472,6 +469,11 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### [0.4.3] — December 2026
+- Tool failures now return an MCP result with `isError: true` instead of a successful result whose text starts with "Error". The hand-written message is kept as is (no `Error executing tool <name>:` prefix). This covers API errors, 404 property guidance, invalid arguments, the URL batch limit, and the destructive-tool safety guard. Empty results ("no rows", "no sitemaps") stay successful. (Fixes #53; thanks [@kuldiph](https://github.com/kuldiph))
+- `reauthenticate` no longer deletes the token before the new sign-in. It used to remove `token.json` first, so a missing OAuth client secrets file or an abandoned browser login left the user signed out. The token is now overwritten only after the flow succeeds.
+- The test suite now uses a temporary `GSC_CONFIG_DIR`. Previously the `reauthenticate` error test deleted the developer's real token file on every run.
 
 ### [0.4.2] — November 2026
 - Fixed OAuth for read-only tokens: the server now requests only the scope the enabled tools need (`webmasters.readonly` by default, the write scope only when `GSC_ALLOW_DESTRUCTIVE=true`) and loads an existing token with its granted scope, so a `webmasters.readonly` token refreshes instead of failing with `invalid_scope`. A failed refresh (or an unreadable token file) no longer deletes the token file — a transient error must not destroy a working credential. (Fixes #56; thanks [@christian-fastcorp](https://github.com/christian-fastcorp))

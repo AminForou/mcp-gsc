@@ -49,7 +49,10 @@ Set `GSC_SKIP_OAUTH=true` to force service account mode and skip OAuth entirely.
    `_check_indexing_single_url` call `.execute()` directly and should keep doing
    so, since `await` is not valid in a `def`.
 4. Return `json.dumps(result)` not formatted text strings (LLMs work better with structured data)
-5. Handle `HttpError` and return a plain string error message on failure
+5. On failure, `return _tool_error(message)`. That sets MCP `isError` and keeps the
+   message as written. Do not `return f"Error: ..."` (clients treat that as success)
+   and do not `raise` (FastMCP prefixes the text with `Error executing tool <name>:`).
+   Empty results ("no rows", "no sitemaps") stay plain strings. They are successful queries.
 
 ```python
 @mcp.tool()
@@ -61,8 +64,8 @@ async def my_new_tool(site_url: str) -> str:
         return json.dumps(result)
     except Exception as e:
         if "404" in str(e):
-            return _site_not_found_error(site_url)
-        return f"Error: {str(e)}"
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error: {str(e)}")
 ```
 
 ## Running tests
