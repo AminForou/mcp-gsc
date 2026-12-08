@@ -602,6 +602,6 @@ Breaking:
 - Flexible `row_limit` parameter (up to 500)
 - Multi-dimension filtering for advanced analytics
 
-### [0.1.0] — Initial release
+### [0.1.0] — March 2025
 - 19 tools covering property management, search analytics, URL inspection, and sitemap management
 - OAuth and service account authentication
