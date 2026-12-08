@@ -9,9 +9,15 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 ## What's New
 
-### [0.4.3] — December 2026
-- **Failures are now real MCP errors.** When a tool fails (API error, unknown property, bad argument, blocked destructive action), the result sets `isError`, so clients and agents can tell a failure from data. The message text is unchanged. Empty results such as "no rows" are still normal results. If your own tooling matched on the text `"Error"`, check `isError` instead. Thanks [@kuldiph](https://github.com/kuldiph). (#53)
-- **`reauthenticate` no longer loses your login on failure.** The old token is replaced only after the new browser sign-in succeeds, so a missing client secrets file or a closed browser tab keeps your current session.
+### [0.5.0] — December 2026
+- **Numbers you can trust.** Analytics results now include `coverage` (the true total and the share of it the rows carry, since Google drops anonymized queries) and `freshness` (the last day Google has finished processing). See [Available Tools](#available-tools).
+- **New `diagnose_traffic_drop` tool:** one call returns the change in totals, the day clicks stepped down, the top losing pages and queries, and an index check on the biggest losers.
+- **Claude Desktop one-click install:** download the `.mcpb` file from the [latest release](https://github.com/AminForou/mcp-gsc/releases/latest) and double-click it. See [Step 2](#claude-desktop-one-click-install).
+- **Safer writes:** every write tool has `dry_run`, every attempt is logged to `writes.log`, repeat sitemap submits within 24 hours are skipped, and the new `GSC_ALLOW_WRITE=true` enables sitemap submits without the delete tools. Thanks [@erickOz](https://github.com/erickOz). (#71)
+- **More ways to pass credentials:** `GSC_CREDENTIALS` and `GSC_OAUTH_CLIENT_SECRETS` accept the JSON itself instead of a path, and `GSC_CREDENTIALS_PATH` accepts keyless impersonation files. Thanks [@rozsazoltan](https://github.com/rozsazoltan) and [@erickOz](https://github.com/erickOz). (#63, #65, #66, #67, #72)
+- **Security fixes:** the OAuth token is now readable by your user only, and the HTTP transport keeps DNS-rebinding protection on when bound to localhost. Thanks [@pzr21](https://github.com/pzr21). (#68, #70)
+- **Accuracy fixes** in `compare_search_periods`, `check_indexing_issues`, `get_performance_overview`, `get_sitemaps`, and `get_search_by_page_query`. Thanks [@michsko544](https://github.com/michsko544). (#74 to #79)
+- **Behavior changes:** `submit_sitemap` now needs `GSC_ALLOW_WRITE=true` (or `GSC_ALLOW_DESTRUCTIVE=true`). `get_sitemaps` renames `indexed_urls` to `submitted_urls`. See the [Changelog](#changelog) for details.
 
 See the full version history in the [Changelog](#changelog) below.
 
@@ -509,6 +515,35 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### [0.5.0] — December 2026
+
+New:
+- Analytics tools (`get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`) return `coverage`: the true total for the same dates and filters from a query without dimensions, and the share of it the returned rows carry.
+- `get_search_analytics`, `get_advanced_search_analytics`, `get_search_by_page_query`, `get_performance_overview`, and `compare_search_periods` return `freshness`: `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` warns when only one period includes partial days.
+- New `diagnose_traffic_drop` tool: compares the last `days` with the window before, finds the day clicks stepped down, lists the top losing pages and queries, and inspects the biggest losing pages.
+- Claude Desktop extension (`.mcpb`), attached to each GitHub release.
+- Write tools (`add_site`, `delete_site`, `submit_sitemap`, `delete_sitemap`, `manage_sitemaps`) take `dry_run`, which returns the exact request without sending it. Every attempt is appended to `writes.log` next to `token.json`. Submitting the same sitemap again within 24 hours is skipped unless `force=true`.
+- `GSC_ALLOW_WRITE=true` enables `submit_sitemap` and requests the write scope without enabling `add_site`, `delete_site`, or `delete_sitemap`. `GSC_ALLOW_DESTRUCTIVE=true` still enables everything. The Claude Desktop extension has a matching toggle. (#71; thanks [@erickOz](https://github.com/erickOz))
+- `GSC_CREDENTIALS` takes a service account JSON key directly, for clients that can inline a file (such as OpenCode's `{file:...}`). It wins over `GSC_CREDENTIALS_PATH`. (Fixes #63 via #65; thanks [@rozsazoltan](https://github.com/rozsazoltan))
+- `GSC_OAUTH_CLIENT_SECRETS` takes the OAuth client secrets JSON directly. (Fixes #66 via #67; thanks [@rozsazoltan](https://github.com/rozsazoltan))
+- `GSC_CREDENTIALS_PATH` accepts any credentials file google-auth can load, such as the keyless `impersonated_service_account` file from `gcloud auth application-default login --impersonate-service-account`. Useful when your organization blocks service account keys. (#72; thanks [@erickOz](https://github.com/erickOz); partly addresses #37)
+
+Security:
+- `token.json` is written as `0600` (owner only), atomically, and tokens left world-readable by older versions are tightened at startup. The default config folder is `0700` and `writes.log` is `0600`. (Fixes #70; thanks [@pzr21](https://github.com/pzr21))
+- With `MCP_TRANSPORT=sse`, DNS-rebinding protection now stays on when `MCP_HOST` is a loopback address, so a web page cannot reach the server through your browser. It is turned off only for other hosts, with a startup warning. The README now says the HTTP transport has no authentication. (Fixes #68; thanks [@pzr21](https://github.com/pzr21))
+- Error messages about a bad credential path are shortened, so a whole JSON key passed by mistake is not echoed into client logs. (#64; thanks [@rozsazoltan](https://github.com/rozsazoltan))
+
+Fixes:
+- `compare_search_periods`: an item missing from one period has a `null` position there and a `null` `position_diff`, instead of a placeholder position of 0 that turned dropped queries into ranking gains. Each item has a `status` (`both`, `new`, or `lost`). (Fixes #79; thanks [@michsko544](https://github.com/michsko544))
+- `compare_search_periods` reads up to 25,000 rows per period (was 1,000) and reports `rows_capped` for each. Items missing from a period that hit the limit are counted in `beyond_row_limit_items` and kept out of the ranking, since their change is unknown. (Fixes #76; thanks [@michsko544](https://github.com/michsko544))
+- `check_indexing_issues`: URLs that could not be inspected (quota, permission, or timeout errors) go to a new `inspection_failed` list and count, instead of being reported as not indexed. (Fixes #77; thanks [@michsko544](https://github.com/michsko544))
+- `get_performance_overview`: the daily trend no longer drops the last day. The date range is inclusive, so it now asks for `days + 1` rows. (Fixes #75; thanks [@michsko544](https://github.com/michsko544))
+- `get_search_by_page_query`: totals come from the page's real total instead of a sum of the returned rows, and a page whose queries are all anonymized returns those totals with empty `rows` and a note, instead of "no data". (Fixes #78; thanks [@michsko544](https://github.com/michsko544))
+
+Breaking:
+- `submit_sitemap` (and `manage_sitemaps` submit) now return an error unless `GSC_ALLOW_WRITE=true` or `GSC_ALLOW_DESTRUCTIVE=true`. Before, it was allowed without a flag but failed with a 403 on the default read-only scope.
+- `get_sitemaps` renames `indexed_urls` to `submitted_urls`. The value was always the number of URLs submitted in the sitemap, not the number indexed. (Fixes #74; thanks [@michsko544](https://github.com/michsko544))
 
 ### [0.4.3] — December 2026
 - Tool failures now return an MCP result with `isError: true` instead of a successful result whose text starts with "Error". The hand-written message is kept as is (no `Error executing tool <name>:` prefix). This covers API errors, 404 property guidance, invalid arguments, the URL batch limit, and the destructive-tool safety guard. Empty results ("no rows", "no sitemaps") stay successful. (Fixes #53; thanks [@kuldiph](https://github.com/kuldiph))
