@@ -26,6 +26,7 @@ if sys.version_info < (3, 11):
 from platformdirs import user_config_dir
 
 import google.auth
+from google.auth.exceptions import DefaultCredentialsError
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -194,7 +195,8 @@ def _load_credentials_file(cred_path):
 def get_gsc_service():
     """
     Returns an authorized Search Console service object.
-    First tries OAuth authentication, then falls back to service account.
+    Tries OAuth authentication, then explicit service account / credential files,
+    then falls back to Application Default Credentials (WIF, GCE/Cloud Run, ADC).
     """
     # Fail-fast if credential env vars are set but point to files that don't exist.
     # Without this, a typo'd or uvx-incompatible path would silently fall through to
@@ -249,7 +251,17 @@ def get_gsc_service():
                 return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
             except Exception as e:
                 continue  # Try the next path if this one fails
-    
+
+    # Fall back to Application Default Credentials (Workload Identity Federation,
+    # GCE/Cloud Run/GKE metadata server, GOOGLE_APPLICATION_CREDENTIALS, or gcloud ADC).
+    try:
+        creds, _ = google.auth.default(scopes=SCOPES)
+        return build("searchconsole", "v1", credentials=creds, cache_discovery=False)
+    except DefaultCredentialsError as e:
+        logging.debug("Application Default Credentials unavailable: %s", e)
+    except Exception as e:
+        logging.warning("Application Default Credentials failed: %s", e)
+
     # If we get here, none of the authentication methods worked.
     # Note: uvx users can't place files "in the script directory" because uvx runs
     # the code from ~/.cache/uv/archive-v0/<hash>/lib/python*/site-packages/ — an
@@ -259,10 +271,13 @@ def get_gsc_service():
         f"1. Set up OAuth by setting GSC_OAUTH_CLIENT_SECRETS_FILE to an absolute path, "
         f"or (for clone installs) placing a client_secrets.json file in the script "
         f"directory, then call the 'reauthenticate' tool to open a browser login window "
-        f"and complete authentication, or\n"
+        f"and complete authentication,\n"
         f"2. Set GSC_CREDENTIALS_PATH to an absolute path, or (for clone installs) "
         f"place a service account credentials file in one of these locations: "
-        f"{', '.join([p for p in POSSIBLE_CREDENTIAL_PATHS[1:] if p])}\n"
+        f"{', '.join([p for p in POSSIBLE_CREDENTIAL_PATHS[1:] if p])}, or\n"
+        f"3. Configure Application Default Credentials (Workload Identity Federation, "
+        f"GCE/Cloud Run/GKE attached service account, GOOGLE_APPLICATION_CREDENTIALS, "
+        f"or `gcloud auth application-default login`).\n"
         f"\n"
         f"If you installed via uvx, the 'script directory' is an internal uv cache "
         f"that you cannot access — you MUST use the environment variables with "
