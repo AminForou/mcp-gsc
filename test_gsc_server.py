@@ -518,7 +518,9 @@ class TestGetSitemaps(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["count"], 1)
         self.assertEqual(data["sitemaps"][0]["warnings"], 1)
         self.assertEqual(data["sitemaps"][0]["status"], "Has warnings")
-        self.assertEqual(data["sitemaps"][0]["indexed_urls"], "1000")
+        # Issue #74: the API's "submitted" count is not an indexed count.
+        self.assertEqual(data["sitemaps"][0]["submitted_urls"], "1000")
+        self.assertNotIn("indexed_urls", data["sitemaps"][0])
 
     async def test_no_sitemaps_returns_message(self):
         mod = _load_module()
@@ -751,6 +753,32 @@ class TestCheckIndexingIssues(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["summary"]["robots_blocked"], 1)
         self.assertEqual(data["issues"]["robots_blocked"], ["https://example.com/blocked/"])
 
+    async def test_inspection_errors_are_not_counted_as_not_indexed(self):
+        # Issue #77: a quota or permission error says nothing about indexing.
+        mod = _load_module()
+        service = _make_service()
+
+        def _inspect(body=None):
+            call = MagicMock()
+            if body["inspectionUrl"].endswith("/err/"):
+                call.execute.side_effect = Exception("429 Quota exceeded")
+            elif body["inspectionUrl"].endswith("/empty/"):
+                call.execute.return_value = {}
+            else:
+                call.execute.return_value = {"inspectionResult": {"indexStatusResult": {
+                    "verdict": "NEUTRAL", "coverageState": "Crawled - currently not indexed",
+                    "pageFetchState": "SUCCESSFUL"}}}
+            return call
+
+        service.urlInspection().index().inspect.side_effect = _inspect
+        urls = ["https://example.com/err/", "https://example.com/empty/", "https://example.com/n/"]
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.check_indexing_issues("https://example.com/", "\n".join(urls)))
+        self.assertEqual(data["summary"]["inspection_failed"], 2)
+        self.assertEqual(data["summary"]["not_indexed"], 1)
+        self.assertTrue(data["issues"]["inspection_failed"][0].startswith("https://example.com/err/ - Error: 429"))
+        self.assertEqual(data["issues"]["not_indexed"], ["https://example.com/n/ - Crawled - currently not indexed"])
+
 
 # ---------------------------------------------------------------------------
 # TestGetPerformanceOverview
@@ -771,6 +799,21 @@ class TestGetPerformanceOverview(unittest.IsolatedAsyncioTestCase):
         data = json.loads(result)
         self.assertEqual(data["totals"]["clicks"], 500)
         self.assertEqual(len(data["daily_trend"]), 2)
+
+    async def test_trend_requests_every_day_in_the_inclusive_range(self):
+        # Issue #75: days=28 spans 29 dates, so rowLimit=28 silently dropped one.
+        mod = _load_module()
+        bodies = []
+        totals = {"rows": [{"keys": [], "clicks": 1, "impressions": 1, "ctr": 1, "position": 1}]}
+
+        def route(body):
+            bodies.append(body)
+            return {"rows": []} if body.get("dimensions") else totals
+
+        with patch("gsc_server.get_gsc_service", return_value=_routed_service(route)):
+            await mod.get_performance_overview("https://example.com/", days=28)
+        trend = next(b for b in bodies if b.get("dimensions") == ["date"] and not _is_freshness_query(b))
+        self.assertEqual(trend["rowLimit"], 29)
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1082,26 @@ class TestGetSearchByPageQuery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["page_url"], "https://example.com/blog/seo/")
         self.assertEqual(data["totals"]["clicks"], 50)
         self.assertEqual(data["rows"][0]["query"], "best seo tool")
+
+    async def _page_query(self, mod, query_rows, total_rows):
+        service = _routed_service(lambda body: {"rows": query_rows} if body.get("dimensions") else {"rows": total_rows})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            return await mod.get_search_by_page_query("https://example.com/", "https://example.com/p/")
+
+    async def test_page_with_only_anonymized_queries_returns_totals(self):
+        # Issue #78: the page had 12 clicks, but every query was anonymized.
+        mod = _load_module()
+        result = await self._page_query(mod, [], [{"keys": [], "clicks": 12, "impressions": 340}])
+        data = json.loads(result)
+        self.assertEqual(data["totals"]["clicks"], 12)
+        self.assertEqual(data["totals"]["impressions"], 340)
+        self.assertEqual(data["rows"], [])
+        self.assertIn("anonymized", data["note"])
+
+    async def test_page_without_any_traffic_says_no_data(self):
+        mod = _load_module()
+        result = await self._page_query(mod, [], [])
+        self.assertIn("No search data found", result)
 
 
 # ---------------------------------------------------------------------------

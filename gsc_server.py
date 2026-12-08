@@ -990,18 +990,20 @@ async def get_sitemaps(site_url: str) -> str:
             elif warnings > 0:
                 status = "Has warnings"
 
-            indexed_urls = None
+            # The API stopped reporting an indexed count per sitemap; "submitted"
+            # is the number of URLs listed in the sitemap, not how many are indexed.
+            submitted_urls = None
             if "contents" in sitemap:
                 for content in sitemap["contents"]:
                     if content.get("type") == "web":
-                        indexed_urls = content.get("submitted")
+                        submitted_urls = content.get("submitted")
                         break
 
             sitemap_list.append({
                 "path": sitemap.get("path", "Unknown"),
                 "last_downloaded": last_downloaded,
                 "status": status,
-                "indexed_urls": indexed_urls,
+                "submitted_urls": submitted_urls,
                 "errors": errors,
                 "warnings": warnings,
             })
@@ -1210,10 +1212,12 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
     """Inspect one URL and classify it into indexing-issue buckets.
 
     Builds its own service so it is safe to run in a worker thread. Never raises:
-    failures are recorded under ``not_indexed``. Returns one string (or None) per
+    failures are recorded under ``inspection_failed``, since a URL that could not be
+    inspected is not known to be unindexed. Returns one string (or None) per
     category so the caller can aggregate results in input order.
     """
     result: Dict[str, Optional[str]] = {
+        "inspection_failed": None,
         "not_indexed": None,
         "canonical_issues": None,
         "robots_blocked": None,
@@ -1226,7 +1230,7 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
         response = service.urlInspection().index().inspect(body=request).execute()
 
         if not response or "inspectionResult" not in response:
-            result["not_indexed"] = f"{page_url} - No inspection data found"
+            result["inspection_failed"] = f"{page_url} - No inspection data found"
             return result
 
         inspection = response["inspectionResult"]
@@ -1255,7 +1259,7 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
         if fetch_state != "SUCCESSFUL":
             result["fetch_issues"] = f"{page_url} - {fetch_state}"
     except Exception as e:
-        result["not_indexed"] = f"{page_url} - Error: {str(e)}"
+        result["inspection_failed"] = f"{page_url} - Error: {str(e)}"
     return result
 
 
@@ -1297,6 +1301,7 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
 
         # Aggregate the per-URL classifications by category, in input order.
         issues_summary = {
+            "inspection_failed": [],
             "not_indexed": [],
             "canonical_issues": [],
             "robots_blocked": [],
@@ -1314,11 +1319,13 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
                 "total_checked": len(url_list),
                 "indexed": len(issues_summary["indexed"]),
                 "not_indexed": len(issues_summary["not_indexed"]),
+                "inspection_failed": len(issues_summary["inspection_failed"]),
                 "canonical_issues": len(issues_summary["canonical_issues"]),
                 "robots_blocked": len(issues_summary["robots_blocked"]),
                 "fetch_issues": len(issues_summary["fetch_issues"]),
             },
             "issues": {
+                "inspection_failed": issues_summary["inspection_failed"],
                 "not_indexed": issues_summary["not_indexed"],
                 "canonical_issues": issues_summary["canonical_issues"],
                 "robots_blocked": issues_summary["robots_blocked"],
@@ -1362,7 +1369,7 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
             "startDate": start_date.strftime("%Y-%m-%d"),
             "endDate": end_date.strftime("%Y-%m-%d"),
             "dimensions": ["date"],
-            "rowLimit": days,
+            "rowLimit": days + 1,  # start_date..end_date is inclusive: days + 1 dates
             "dataState": DATA_STATE
         }
         
@@ -1823,11 +1830,18 @@ async def get_search_by_page_query(
             _settled_through(service, site_url),
         )
         
-        if not response.get("rows"):
+        query_rows = response.get("rows") or []
+        # Totals are the page's real totals, not a sum of query rows: Google omits
+        # anonymized queries, so the rows usually carry only part of the page's clicks.
+        coverage = _coverage(query_rows, total_response, ["query"])
+        total_clicks = coverage["total_clicks"]
+        total_impressions = coverage["total_impressions"]
+
+        if not query_rows and not total_clicks and not total_impressions:
             return f"No search data found for page {page_url} in the last {days} days."
         
         rows = []
-        for row in response.get("rows", []):
+        for row in query_rows:
             rows.append({
                 "query": row.get("keys", ["Unknown"])[0],
                 "clicks": row.get("clicks", 0),
@@ -1836,13 +1850,7 @@ async def get_search_by_page_query(
                 "position": round(row.get("position", 0), 1),
             })
 
-        # Totals are the page's real totals, not a sum of query rows: Google omits
-        # anonymized queries, so the rows usually carry only part of the page's clicks.
-        coverage = _coverage(response["rows"], total_response, ["query"])
-        total_clicks = coverage["total_clicks"]
-        total_impressions = coverage["total_impressions"]
-
-        return json.dumps({
+        result = {
             "site_url": site_url,
             "page_url": page_url,
             "date_range": {
@@ -1859,7 +1867,13 @@ async def get_search_by_page_query(
             "row_count": len(rows),
             "coverage": coverage,
             "rows": rows,
-        })
+        }
+        if not rows:
+            result["note"] = (
+                "This page has search traffic, but every query behind it is anonymized "
+                "(rare or personal queries Google does not report), so there are no query rows."
+            )
+        return json.dumps(result)
     except Exception as e:
         return _tool_error(f"Error retrieving page query data: {str(e)}")
 
