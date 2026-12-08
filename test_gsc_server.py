@@ -1916,5 +1916,87 @@ class TestCredentialFileTypes(unittest.TestCase):
             generic.assert_called_once_with(path, scopes=mod.SCOPES)
 
 
+class TestApplicationDefaultCredentialsFallback(unittest.TestCase):
+    """Issue #37: keyless ADC fallback (WIF, GCE/Cloud Run metadata, GOOGLE_APPLICATION_CREDENTIALS)."""
+
+    def test_adc_fallback_used_when_no_explicit_credentials_exist(self):
+        mod = _load_module({"GSC_SKIP_OAUTH": "true"})
+        mock_creds = MagicMock()
+        mock_service = MagicMock()
+        with patch.object(mod, "POSSIBLE_CREDENTIAL_PATHS", []), \
+             patch.object(mod.google.auth, "default", return_value=(mock_creds, "proj")) as adc, \
+             patch.object(mod, "build", return_value=mock_service) as build_mock:
+            result = mod.get_gsc_service()
+        self.assertIs(result, mock_service)
+        adc.assert_called_once_with(scopes=mod.SCOPES)
+        build_mock.assert_called_once_with(
+            "searchconsole", "v1", credentials=mock_creds, cache_discovery=False
+        )
+
+    def test_adc_fallback_runs_after_oauth_failure_when_skip_oauth_false(self):
+        mod = _load_module({"GSC_SKIP_OAUTH": "false"})
+        mock_creds = MagicMock()
+        mock_service = MagicMock()
+        with patch.object(mod, "POSSIBLE_CREDENTIAL_PATHS", []), \
+             patch.object(mod, "get_gsc_service_oauth", side_effect=FileNotFoundError("no secrets")), \
+             patch.object(mod.google.auth, "default", return_value=(mock_creds, None)) as adc, \
+             patch.object(mod, "build", return_value=mock_service) as build_mock:
+            result = mod.get_gsc_service()
+        self.assertIs(result, mock_service)
+        adc.assert_called_once_with(scopes=mod.SCOPES)
+        build_mock.assert_called_once_with(
+            "searchconsole", "v1", credentials=mock_creds, cache_discovery=False
+        )
+
+    def test_explicit_gsc_credentials_takes_precedence_over_adc(self):
+        mod = _load_module({
+            "GSC_SKIP_OAUTH": "true",
+            "GSC_CREDENTIALS": '{"type": "service_account", "client_email": "a@b.c"}',
+        })
+        sa_creds = MagicMock()
+        with patch.object(mod, "POSSIBLE_CREDENTIAL_PATHS", []), \
+             patch.object(mod.service_account.Credentials, "from_service_account_info", return_value=sa_creds), \
+             patch.object(mod.google.auth, "default") as adc, \
+             patch.object(mod, "build", return_value=MagicMock()) as build_mock:
+            mod.get_gsc_service()
+        adc.assert_not_called()
+        build_mock.assert_called_once_with(
+            "searchconsole", "v1", credentials=sa_creds, cache_discovery=False
+        )
+
+    def test_explicit_gsc_credentials_path_takes_precedence_over_adc(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cred_path = os.path.join(tmpdir, "sa.json")
+            with open(cred_path, "w") as f:
+                json.dump({"type": "service_account"}, f)
+            mod = _load_module({
+                "GSC_SKIP_OAUTH": "true",
+                "GSC_CREDENTIALS_PATH": cred_path,
+            })
+            file_creds = MagicMock()
+            with patch.object(mod, "_load_credentials_file", return_value=file_creds), \
+                 patch.object(mod.google.auth, "default") as adc, \
+                 patch.object(mod, "build", return_value=MagicMock()) as build_mock:
+                mod.get_gsc_service()
+            adc.assert_not_called()
+            build_mock.assert_called_once_with(
+                "searchconsole", "v1", credentials=file_creds, cache_discovery=False
+            )
+
+    def test_adc_default_credentials_error_raises_auth_file_not_found(self):
+        mod = _load_module({"GSC_SKIP_OAUTH": "true"})
+        with patch.object(mod, "POSSIBLE_CREDENTIAL_PATHS", []), \
+             patch.object(
+                 mod.google.auth,
+                 "default",
+                 side_effect=mod.DefaultCredentialsError("Could not automatically determine credentials"),
+             ):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                mod.get_gsc_service()
+        msg = str(ctx.exception)
+        self.assertIn("Authentication failed", msg)
+        self.assertIn("Application Default Credentials", msg)
+
+
 if __name__ == "__main__":
     unittest.main()
