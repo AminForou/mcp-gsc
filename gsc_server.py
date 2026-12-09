@@ -616,8 +616,12 @@ def _freshness(settled_through: Optional[str], data_state: str, end_date: str) -
 GENERATIVE_AI_SCOPE = "generativeAi"
 GENERATIVE_AI_DATA_START = "2026-05-18"
 GENERATIVE_AI_SEARCH_TYPES = {"web": "web", "webmultimodal": "webMultimodal", "discover": "discover"}
-GENERATIVE_AI_DIMENSIONS = ("page", "country", "device", "date")
-_GENERATIVE_AI_BLOCKED = {"query": "query", "searchappearance": "searchAppearance"}
+GENERATIVE_AI_DIMENSIONS = ("page", "country", "device", "date", "hour")
+_GENERATIVE_AI_BLOCKED = {
+    "query": "query",
+    "searchappearance": "searchAppearance",
+    "brandedclassification": "brandedClassification",
+}
 
 
 def _resolve_scope(scope: Optional[str]):
@@ -644,7 +648,8 @@ def _generative_ai_problem(search_type: str, dimensions: List[str], filters: Lis
     if grouped:
         return (
             f"scope 'generativeAi' cannot group by {', '.join(grouped)}: Google does not expose "
-            "queries or search appearance for AI features. Group by page, country, device or date."
+            "queries, search appearance or branded classification for AI features. Group by page, "
+            "country, device or date."
         )
     filtered = [
         _GENERATIVE_AI_BLOCKED[str(f.get("dimension", "")).lower()]
@@ -654,7 +659,8 @@ def _generative_ai_problem(search_type: str, dimensions: List[str], filters: Lis
     if filtered:
         return (
             f"scope 'generativeAi' cannot filter by {', '.join(filtered)}: Google does not expose "
-            "queries or search appearance for AI features. Filter by page, country or device."
+            "queries, search appearance or branded classification for AI features. Filter by page, "
+            "country or device."
         )
     return None
 
@@ -1488,7 +1494,7 @@ async def get_advanced_search_analytics(
     site_url: str, 
     start_date: str | None = None, 
     end_date: str | None = None, 
-    dimensions: str = "query", 
+    dimensions: str | None = None, 
     search_type: str = "WEB",
     row_limit: int = 1000,
     start_row: int = 0,
@@ -1511,7 +1517,8 @@ async def get_advanced_search_analytics(
                   domain property as site_url and filter by page to analyze a specific subdomain.
         start_date: Start date in YYYY-MM-DD format (defaults to 28 days ago)
         end_date: End date in YYYY-MM-DD format (defaults to today)
-        dimensions: Dimensions to group by, comma-separated (e.g., "query,page,device")
+        dimensions: Dimensions to group by, comma-separated (e.g., "query,page,device").
+                    Default: query; page when scope is generativeAi.
         search_type: Type of search results (WEB, IMAGE, VIDEO, NEWS, DISCOVER, WEBMULTIMODAL)
         row_limit: Maximum number of rows to return (max 25000)
         start_row: Starting row for pagination
@@ -1531,8 +1538,8 @@ async def get_advanced_search_analytics(
         data_state: Data freshness — "all" (default, matches GSC dashboard) or "final" (confirmed data only, 2-3 day lag)
         scope: "overall" (default, all results including AI features) or "generativeAi" (only
                AI Overviews and AI Mode for WEB/WEBMULTIMODAL, AI features for DISCOVER; data
-               from 2026-05-18). generativeAi rows have no position, and query/searchAppearance
-               can't be grouped or filtered on.
+               from 2026-05-18). generativeAi rows have no position, and query,
+               searchAppearance and brandedClassification can't be grouped or filtered on.
     """
     try:
         service = get_gsc_service()
@@ -1540,6 +1547,8 @@ async def get_advanced_search_analytics(
         resolved_scope, scope_error = _resolve_scope(scope)
         if scope_error:
             return _tool_error(scope_error)
+        if not dimensions:
+            dimensions = "page" if resolved_scope == GENERATIVE_AI_SCOPE else "query"
 
         # Calculate date range if not provided
         if not end_date:
@@ -1770,7 +1779,10 @@ async def compare_search_periods(
         period2_rows = period2_response.get("rows", [])
         
         if not period1_rows and not period2_rows:
-            return f"No data found for either period for {site_url}."
+            msg = f"No data found for either period for {site_url}."
+            if is_ai and max(period1_end, period2_end) < GENERATIVE_AI_DATA_START:
+                msg += f" Generative AI data starts on {GENERATIVE_AI_DATA_START}."
+            return msg
 
         # A period that hit the row cap was cut off: a key missing from it may
         # still have traffic there, so it cannot be scored as a gain or loss.
@@ -1914,9 +1926,8 @@ def _ai_vs_overall(ai: Dict[str, Any], overall: Optional[Dict[str, Any]]) -> Dic
     o_impressions = overall.get("impressions", 0)
     o_ctr = overall.get("ctr", 0)
     if ai.get("clicks", 0) > o_clicks or ai.get("impressions", 0) > o_impressions:
-        # AI traffic is part of overall traffic, so this overall row is missing data
-        # (Google omits part of overall traffic when page is combined with country or
-        # device). A share computed from it would be meaningless, possibly above 1.
+        # AI traffic is part of overall traffic, so this overall row is missing data.
+        # A share computed from it would be meaningless, possibly above 1.
         return {
             "overall_clicks": o_clicks,
             "overall_impressions": o_impressions,
@@ -1936,19 +1947,18 @@ def _ai_vs_overall(ai: Dict[str, Any], overall: Optional[Dict[str, Any]]) -> Dic
     }
 
 
-def _total_row(response: dict, total_response: Optional[dict], dimensions: List[str]) -> Optional[Dict[str, Any]]:
-    """The single total row for a query run through ``_query_with_total``."""
-    if not dimensions:
-        return (response.get("rows") or [None])[0]
-    if total_response is not None:
-        return (total_response.get("rows") or [None])[0]
-    # Date-only grouping: the rows already add up to the total.
-    rows = response.get("rows") or []
-    if not rows:
+def _first_row(response: Optional[dict]) -> Optional[Dict[str, Any]]:
+    return ((response or {}).get("rows") or [None])[0]
+
+
+def _breakdown_coverage(rows: List[Dict[str, Any]], total: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Share of a total that a set of rows carries, by clicks, or by impressions without clicks."""
+    if not total:
         return None
-    clicks = sum(r.get("clicks", 0) for r in rows)
-    impressions = sum(r.get("impressions", 0) for r in rows)
-    return {"clicks": clicks, "impressions": impressions, "ctr": clicks / impressions if impressions else 0}
+    for metric in ("clicks", "impressions"):
+        if total.get(metric):
+            return sum(r.get(metric, 0) for r in rows) / total[metric]
+    return None
 
 
 @mcp.tool()
@@ -1976,15 +1986,22 @@ async def get_generative_ai_performance(
     and "which pages win in AI features".
 
     Google gives no average position and no queries for AI features, so dimensions are page,
-    country, device and date only.
+    country, device, date and hour only.
+
+    Per-row overall numbers are left out when Google's overall breakdown for the slice is
+    incomplete: always when page is combined with country or device (Google serves that
+    breakdown from query-level data, which drops anonymized queries), and whenever the overall
+    rows carry less than 95% of the overall total. AI rows and all totals stay complete.
 
     Args:
         site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
                   "sc-domain:example.com").
         start_date: Start date in YYYY-MM-DD format (defaults to 28 days ago)
         end_date: End date in YYYY-MM-DD format (defaults to today)
-        dimensions: Comma-separated grouping: page, country, device, date. Empty (default)
-                    returns totals only. "date" alone gives a daily trend.
+        dimensions: Comma-separated grouping: page, country, device, date, hour. Empty (default)
+                    returns totals only. "date" (or "hour") alone gives a full trend, in time
+                    order and not cut by row_limit. "hour" uses Google's hourly data (dataState
+                    hourly_all, recent days only, partial for the latest hours).
         search_type: "web" (default: text searches), "webMultimodal" (Google Lens, Circle to
                      Search, image uploads) or "discover"
         filters: JSON array of {"dimension", "operator", "expression"} objects, AND logic.
@@ -1993,9 +2010,9 @@ async def get_generative_ai_performance(
                  includingRegex, excludingRegex.
                  Example: [{"dimension":"page","operator":"contains","expression":"/blog/"}]
         row_limit: Maximum rows to return when grouping (default 100, max 25000). Rows come
-                   back ordered by AI clicks.
+                   back ordered by AI clicks. Ignored for a date-only or hour-only trend.
         sort_by: Re-sort the returned rows by clicks (default), impressions, ctr or
-                 ai_click_share. A date-only grouping is always returned in date order.
+                 ai_click_share. A date-only or hour-only trend is always in time order.
         compare_to_overall: Also fetch overall numbers and AI shares (default true)
         data_state: "all" (default, matches GSC dashboard) or "final" (confirmed data only)
     """
@@ -2021,15 +2038,19 @@ async def get_generative_ai_performance(
                 "'web', 'webMultimodal' and 'discover'."
             )
 
-        dimension_list = [d.strip() for d in dimensions.split(",") if d.strip()]
-        problem = _generative_ai_problem(api_type, dimension_list, [])
+        canonical = {d.lower(): d for d in GENERATIVE_AI_DIMENSIONS}
+        raw_dimensions = [d.strip() for d in dimensions.split(",") if d.strip()]
+        problem = _generative_ai_problem(api_type, raw_dimensions, [])
         if problem:
             return _tool_error(problem)
-        unknown = [d for d in dimension_list if d not in GENERATIVE_AI_DIMENSIONS]
+        unknown = [d for d in raw_dimensions if d.lower() not in canonical]
         if unknown:
             return _tool_error(
-                f"Unsupported dimension(s): {', '.join(unknown)}. Use page, country, device or date."
+                f"Unsupported dimension(s): {', '.join(unknown)}. Use page, country, device, date or hour."
             )
+        dimension_list = [canonical[d.lower()] for d in raw_dimensions]
+        if "hour" in dimension_list and dimension_list != ["hour"]:
+            return _tool_error("Group by hour on its own (hour keys already include the date).")
 
         filter_list: List[Dict[str, Any]] = []
         if filters:
@@ -2055,6 +2076,24 @@ async def get_generative_ai_performance(
         if sort_by == "ai_click_share" and not compare_to_overall:
             return _tool_error("sort_by 'ai_click_share' needs compare_to_overall=true.")
 
+        def involves(dim: str) -> bool:
+            return dim in dimension_list or any(str(f["dimension"]).lower() == dim for f in filter_list)
+
+        # Google serves overall breakdowns that combine page with country or device from
+        # query-level data, which drops anonymized queries: live, such rows carried about a
+        # quarter of overall clicks while the AI rows carried all AI clicks. Comparing rows
+        # there would be wrong for every row, so overall rows are not fetched at all.
+        page_split = involves("page") and (involves("country") or involves("device"))
+        compare_rows = compare_to_overall and bool(dimension_list) and not page_split
+        if sort_by == "ai_click_share" and dimension_list and page_split:
+            return _tool_error(
+                "Per-row ai_click_share isn't available when page is combined with country or device: "
+                "Google's overall breakdown for that slice drops anonymized queries. Group by page "
+                "alone, or by country/device without a page filter."
+            )
+
+        hourly = "hour" in dimension_list
+        time_series = bool(dimension_list) and set(dimension_list) <= {"date", "hour"}
         base = {
             "startDate": start_date,
             "endDate": end_date,
@@ -2063,32 +2102,33 @@ async def get_generative_ai_performance(
         }
         if filter_list:
             base["dimensionFilterGroups"] = [{"filters": filter_list}]
-        effective_row_limit = max(1, min(row_limit, 25000))
+        effective_row_limit = COMPARE_ROW_LIMIT if time_series else max(1, min(row_limit, 25000))
 
-        ai_request = {**base, "scope": GENERATIVE_AI_SCOPE}
-        overall_request = {**base, "scope": "overall"}
-        if dimension_list:
-            ai_request.update(dimensions=dimension_list, rowLimit=effective_row_limit)
-            # Overall rows are joined to the AI rows by key, so read as many as allowed:
-            # a page with AI clicks can sit far down the overall clicks ranking.
-            overall_request.update(dimensions=dimension_list, rowLimit=COMPARE_ROW_LIMIT)
+        def query(body):
+            return _execute(service.searchanalytics().query(siteUrl=site_url, body=body))
 
-        tasks = [
-            _query_with_total(service, site_url, ai_request),
-            _settled_through(service, site_url),
-        ]
+        # Totals always come from a query without dimensions, never from summing rows,
+        # which row limits and anonymization cut.
+        ai_total_body = {**base, "scope": GENERATIVE_AI_SCOPE}
+        overall_total_body = {**base, "scope": "overall"}
+        # Google accepts dataState hourly_all only on queries grouped by hour.
+        rows_extra = {"dimensions": dimension_list}
+        if hourly:
+            rows_extra["dataState"] = "hourly_all"
+        tasks = {"ai_total": query(ai_total_body), "settled": _settled_through(service, site_url)}
         if compare_to_overall:
-            tasks.append(_query_with_total(service, site_url, overall_request))
-        results = await asyncio.gather(*tasks)
-        ai_response, ai_total_response = results[0]
-        settled = results[1]
-        overall_response, overall_total_response = results[2] if compare_to_overall else ({}, None)
+            tasks["overall_total"] = query(overall_total_body)
+        if dimension_list:
+            tasks["ai_rows"] = query({**ai_total_body, **rows_extra, "rowLimit": effective_row_limit})
+            if compare_rows:
+                # Overall rows are joined to the AI rows by key, so read as many as allowed:
+                # a page with AI clicks can sit far down the overall clicks ranking.
+                tasks["overall_rows"] = query({**overall_total_body, **rows_extra, "rowLimit": COMPARE_ROW_LIMIT})
+        done = dict(zip(tasks.keys(), await asyncio.gather(*tasks.values())))
 
-        ai_rows = ai_response.get("rows") or []
-        ai_total = _total_row(ai_response, ai_total_response, dimension_list)
-        overall_total = (
-            _total_row(overall_response, overall_total_response, dimension_list) if compare_to_overall else None
-        )
+        ai_total_response = done["ai_total"]
+        ai_total = _first_row(ai_total_response)
+        overall_total = _first_row(done.get("overall_total"))
         if not ai_total or not ai_total.get("impressions"):
             msg = f"No generative AI data for {site_url} ({api_type}, {start_date} to {end_date})."
             if end_date < GENERATIVE_AI_DATA_START:
@@ -2109,6 +2149,12 @@ async def get_generative_ai_performance(
             totals.update(_ai_vs_overall(ai_total, overall_total))
 
         notes = _generative_ai_notes(start_date)
+        if hourly:
+            notes.append(
+                "Hourly rows use Google's hourly data (dataState hourly_all): it covers recent days only "
+                "and includes partial data for the latest hours, so the rows need not add up to the "
+                "totals, which cover the whole date range."
+            )
         result: Dict[str, Any] = {
             "site_url": site_url,
             "date_range": {"start": start_date, "end": end_date},
@@ -2116,13 +2162,42 @@ async def get_generative_ai_performance(
             "scope": GENERATIVE_AI_SCOPE,
             "dimensions": dimension_list,
             "filters_applied": filter_list,
-            "freshness": _freshness(settled, resolved_data_state, end_date),
+            "freshness": _freshness(done["settled"], "all" if hourly else resolved_data_state, end_date),
             "totals": totals,
         }
 
         if dimension_list:
-            overall_rows = overall_response.get("rows") or []
-            overall_by_key = {tuple(r.get("keys", [])): r for r in overall_rows}
+            ai_rows = done["ai_rows"].get("rows") or []
+            overall_rows = (done.get("overall_rows") or {}).get("rows") or []
+            overall_capped = len(overall_rows) >= COMPARE_ROW_LIMIT
+            by_row = compare_rows
+            if compare_rows and not overall_capped and not hourly:
+                # Backstop for slices not covered by the page_split rule: if Google's overall
+                # rows don't add up to the overall total, every per-row share is suspect.
+                share = _breakdown_coverage(overall_rows, overall_total)
+                if share is not None:
+                    result["overall_rows_coverage"] = round(share, 4)
+                    if share < 0.95:
+                        by_row = False
+                        notes.append(
+                            f"Per-row overall numbers are left out: Google's overall breakdown for this "
+                            f"grouping carries only {share:.0%} of the overall total, so per-row shares "
+                            "would be overstated. AI rows and all totals are complete."
+                        )
+            if compare_to_overall and page_split:
+                notes.append(
+                    "Per-row overall numbers are left out: when page is combined with country or device, "
+                    "Google serves the overall breakdown from query-level data, which drops anonymized "
+                    "queries, so per-row shares would be wrong. AI rows and all totals are complete. "
+                    "Group by page alone, or by country/device without a page filter, for per-row shares."
+                )
+            if by_row and overall_capped:
+                notes.append(
+                    f"Overall rows hit the {COMPARE_ROW_LIMIT:,}-row API limit; rows whose overall "
+                    "numbers were cut off have null overall_* values. Add a filter to narrow it."
+                )
+
+            overall_by_key = {tuple(r.get("keys", [])): r for r in overall_rows} if by_row else {}
             rows = []
             for row in ai_rows:
                 keys = row.get("keys", [])
@@ -2132,40 +2207,22 @@ async def get_generative_ai_performance(
                 entry["clicks"] = row.get("clicks", 0)
                 entry["impressions"] = row.get("impressions", 0)
                 entry["ctr"] = round(row.get("ctr", 0), 4)
-                if compare_to_overall:
+                if by_row:
                     entry.update(_ai_vs_overall(row, overall_by_key.get(tuple(keys))))
                 rows.append(entry)
 
-            if dimension_list == ["date"]:
-                rows.sort(key=lambda r: r["date"])
+            if time_series:
+                rows.sort(key=lambda r: tuple(r[d] for d in dimension_list))
             elif sort_by != "clicks":
                 rows.sort(key=lambda r: r.get(sort_by) or 0, reverse=True)
 
             coverage = _coverage(ai_rows, ai_total_response, dimension_list)
             if coverage:
                 result["coverage"] = coverage
+            if compare_to_overall:
+                result["overall_by_row"] = by_row
             result["row_count"] = len(rows)
             result["rows_capped"] = len(ai_rows) == effective_row_limit
-            if compare_to_overall and len(overall_rows) >= COMPARE_ROW_LIMIT:
-                notes.append(
-                    f"Overall rows hit the {COMPARE_ROW_LIMIT:,}-row API limit; rows whose overall "
-                    "numbers were cut off have null overall_* values. Add a filter to narrow it."
-                )
-            elif compare_to_overall and overall_total and overall_total.get("clicks"):
-                # Google's AI rows always add up to the AI total, but its overall rows can
-                # carry only part of the overall total (seen when a page filter is combined
-                # with a country or device grouping). Per-row shares are then overstated.
-                row_clicks = sum(r.get("clicks", 0) for r in overall_rows)
-                coverage_share = row_clicks / overall_total["clicks"]
-                result["overall_rows_clicks_coverage"] = round(coverage_share, 4)
-                if coverage_share < 0.95:
-                    notes.append(
-                        f"Google's overall breakdown for this grouping carries only "
-                        f"{coverage_share:.0%} of overall clicks, so per-row overall_* numbers are "
-                        "undercounts and per-row AI shares are overstated (rows where AI exceeds "
-                        "overall are flagged overall_incomplete). The totals are complete. Group by "
-                        "page alone, or drop the page filter, for reliable per-row shares."
-                    )
             result["rows"] = rows
 
         if compare_to_overall:

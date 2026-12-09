@@ -70,7 +70,7 @@ See the full version history in the [Changelog](#changelog) below.
 | `manage_sitemaps` | Submit or delete sitemaps | Site URL, action |
 | `reauthenticate` | Re-run the OAuth browser login (switch accounts) | Nothing |
 
-*Ask your AI assistant to "call get_capabilities" for the full list of all 22 tools.*
+*Ask your AI assistant to "call get_capabilities" for the full list of all 23 tools.*
 
 Analytics results also include two context fields:
 
@@ -522,8 +522,8 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 
 New:
 - Generative AI performance data, from the Search Analytics API `scope` parameter Google added on 2026-12-09. Covers AI Overviews and AI Mode in Search (`web`, `webMultimodal`) and AI features in Discover; data starts 2026-05-18.
-- New `get_generative_ai_performance` tool: AI clicks, impressions and CTR, totals or by page, country, device or date. With `compare_to_overall` (default) it also returns the overall numbers for the same slice and `ai_click_share`, `ai_impression_share` and `ai_ctr_vs_overall`. When Google's overall breakdown carries only part of the overall total (seen when a page filter is combined with a country grouping), rows where AI exceeds overall are flagged `overall_incomplete` and a note says how much is missing.
-- `get_advanced_search_analytics` and `compare_search_periods` take `scope` (`overall` by default, or `generativeAi`). With `generativeAi`, rows have no position, grouping or filtering by query or search appearance returns a clear error instead of an API 400, and `compare_search_periods` groups by page unless told otherwise.
+- New `get_generative_ai_performance` tool: AI clicks, impressions and CTR, totals or by page, country, device, date or hour. With `compare_to_overall` (default) it also returns the overall numbers for the same slice and `ai_click_share`, `ai_impression_share` and `ai_ctr_vs_overall`. Totals always come from a query without dimensions, and a date or hour trend is never cut by `row_limit`. Per-row overall numbers are left out (`overall_by_row: false`, with a note) when Google's overall breakdown is incomplete: always when page is combined with country or device, since Google serves that breakdown from query-level data that drops anonymized queries, and whenever the overall rows carry less than 95% of the overall total.
+- `get_advanced_search_analytics` and `compare_search_periods` take `scope` (`overall` by default, or `generativeAi`). With `generativeAi`, rows have no position, grouping or filtering by query, search appearance or branded classification returns a clear error instead of an API 400, and both tools group by page unless told otherwise.
 - `get_advanced_search_analytics` documents `WEBMULTIMODAL` as a search type.
 
 ### [0.5.0] — December 2026
