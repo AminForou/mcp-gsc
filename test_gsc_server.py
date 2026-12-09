@@ -1916,5 +1916,513 @@ class TestCredentialFileTypes(unittest.TestCase):
             generic.assert_called_once_with(path, scopes=mod.SCOPES)
 
 
+# ---------------------------------------------------------------------------
+# Generative AI scope
+# ---------------------------------------------------------------------------
+
+def _scoped_route(ai, overall):
+    """Route queries by scope and by whether they have dimensions.
+
+    ``ai`` / ``overall`` are dicts with "rows" (dimensioned query) and "total" (no dimensions).
+    """
+    def route(body):
+        side = ai if body.get("scope") == "generativeAi" else overall
+        if body.get("dimensions"):
+            return {"rows": side["rows"][: body.get("rowLimit", 1000)]}
+        return {"rows": [side["total"]]} if side.get("total") else {}
+    return route
+
+
+def _query_bodies(service):
+    return [
+        c.kwargs["body"] for c in service.searchanalytics().query.call_args_list
+        if "body" in c.kwargs and not _is_freshness_query(c.kwargs["body"])
+    ]
+
+
+class TestGenerativeAiPerformance(unittest.IsolatedAsyncioTestCase):
+
+    async def test_totals_carry_overall_and_shares(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [], "total": {"clicks": 158, "impressions": 10860, "ctr": 0.014548}},
+            {"rows": [], "total": {"clicks": 462, "impressions": 130602, "ctr": 0.003537, "position": 10.1}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/")
+        data = json.loads(result)
+        totals = data["totals"]
+        self.assertEqual(totals["clicks"], 158)
+        self.assertEqual(totals["overall_clicks"], 462)
+        self.assertEqual(totals["ai_click_share"], round(158 / 462, 4))
+        self.assertEqual(totals["ai_impression_share"], round(10860 / 130602, 4))
+        self.assertEqual(totals["ai_ctr_vs_overall"], round(0.014548 / 0.003537, 2))
+        self.assertNotIn("position", totals)
+        self.assertNotIn("rows", data)
+        bodies = _query_bodies(service)
+        self.assertEqual({b["scope"] for b in bodies}, {"generativeAi", "overall"})
+        self.assertTrue(all(b["type"] == "web" for b in bodies))
+
+    async def test_page_rows_join_overall_by_key(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {
+                "rows": [
+                    {"keys": ["https://example.com/a"], "clicks": 10, "impressions": 100, "ctr": 0.1},
+                    {"keys": ["https://example.com/b"], "clicks": 5, "impressions": 400, "ctr": 0.0125},
+                ],
+                "total": {"clicks": 15, "impressions": 500, "ctr": 0.03},
+            },
+            {
+                "rows": [
+                    {"keys": ["https://example.com/b"], "clicks": 50, "impressions": 4000, "ctr": 0.0125, "position": 4},
+                    {"keys": ["https://example.com/a"], "clicks": 20, "impressions": 1000, "ctr": 0.02, "position": 6},
+                ],
+                "total": {"clicks": 70, "impressions": 5000, "ctr": 0.014, "position": 5},
+            },
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="page")
+        data = json.loads(result)
+        rows = {r["page"]: r for r in data["rows"]}
+        self.assertEqual(rows["https://example.com/a"]["overall_clicks"], 20)
+        self.assertEqual(rows["https://example.com/a"]["ai_click_share"], 0.5)
+        self.assertEqual(rows["https://example.com/b"]["ai_click_share"], 0.1)
+        self.assertEqual(data["coverage"]["total_clicks"], 15)
+        overall_dim_body = next(
+            b for b in _query_bodies(service) if b["scope"] == "overall" and b.get("dimensions")
+        )
+        self.assertEqual(overall_dim_body["rowLimit"], 25000)
+
+    async def test_sort_by_ai_click_share(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {
+                "rows": [
+                    {"keys": ["/a"], "clicks": 10, "impressions": 100, "ctr": 0.1},
+                    {"keys": ["/b"], "clicks": 5, "impressions": 50, "ctr": 0.1},
+                ],
+                "total": {"clicks": 15, "impressions": 150, "ctr": 0.1},
+            },
+            {
+                "rows": [
+                    {"keys": ["/a"], "clicks": 100, "impressions": 1000, "ctr": 0.1},
+                    {"keys": ["/b"], "clicks": 6, "impressions": 60, "ctr": 0.1},
+                ],
+                "total": {"clicks": 106, "impressions": 1060, "ctr": 0.1},
+            },
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", dimensions="page", sort_by="ai_click_share"
+            )
+        self.assertEqual([r["page"] for r in json.loads(result)["rows"]], ["/b", "/a"])
+
+    async def test_compare_to_overall_false_skips_overall_query(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [], "total": {"clicks": 3, "impressions": 30, "ctr": 0.1}},
+            {"rows": [], "total": {"clicks": 99, "impressions": 999, "ctr": 0.1}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", compare_to_overall=False
+            )
+        data = json.loads(result)
+        self.assertNotIn("overall_clicks", data["totals"])
+        self.assertEqual({b["scope"] for b in _query_bodies(service)}, {"generativeAi"})
+
+    async def test_rejects_query_dimension(self):
+        mod = _load_module()
+        service = _make_service()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="query")
+        self.assertTrue(result.isError)
+        self.assertIn("cannot group by query", _text(result))
+        service.searchanalytics().query.assert_not_called()
+
+    async def test_rejects_query_filter(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/",
+                filters='[{"dimension":"query","operator":"contains","expression":"x"}]',
+            )
+        self.assertTrue(result.isError)
+        self.assertIn("cannot filter by query", _text(result))
+
+    async def test_rejects_image_search_type(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_generative_ai_performance("https://example.com/", search_type="image")
+        self.assertTrue(result.isError)
+        self.assertIn("webMultimodal", _text(result))
+
+    async def test_web_multimodal_maps_to_api_value(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [], "total": {"clicks": 0, "impressions": 52, "ctr": 0}},
+            {"rows": [], "total": {"clicks": 1, "impressions": 900, "ctr": 0.001}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", search_type="WEBMULTIMODAL"
+            )
+        self.assertEqual(json.loads(result)["search_type"], "webMultimodal")
+        self.assertTrue(all(b["type"] == "webMultimodal" for b in _query_bodies(service)))
+
+    async def test_no_ai_impressions_is_plain_message(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [], "total": {"clicks": 0, "impressions": 0, "ctr": 0}},
+            {"rows": [], "total": {"clicks": 5, "impressions": 50, "ctr": 0.1}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", search_type="discover")
+        self.assertIsInstance(result, str)
+        self.assertIn("No generative AI data", result)
+
+    async def test_window_before_data_start_says_so(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route({"rows": [], "total": None}, {"rows": [], "total": None}))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", start_date="2026-04-01", end_date="2026-05-01"
+            )
+        self.assertIn("starts on 2026-05-18", result)
+
+    async def test_date_trend_is_complete_and_totals_ignore_row_limit(self):
+        # Review finding: totals were summed from rows cut by row_limit (312 vs 841 clicks live).
+        mod = _load_module()
+        days = [f"2026-11-{d:02d}" for d in range(1, 31)]
+        service = _routed_service(_scoped_route(
+            {
+                "rows": [{"keys": [d], "clicks": 2, "impressions": 20, "ctr": 0.1} for d in reversed(days)],
+                "total": {"clicks": 60, "impressions": 600, "ctr": 0.1},
+            },
+            {
+                "rows": [{"keys": [d], "clicks": 8, "impressions": 80, "ctr": 0.1} for d in days],
+                "total": {"clicks": 240, "impressions": 2400, "ctr": 0.1},
+            },
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", start_date="2026-11-01", end_date="2026-11-30",
+                dimensions="date", row_limit=5,
+            )
+        data = json.loads(result)
+        self.assertEqual([r["date"] for r in data["rows"]], days)
+        self.assertEqual(data["totals"]["clicks"], 60)
+        self.assertEqual(data["totals"]["overall_clicks"], 240)
+        self.assertEqual(data["totals"]["ai_click_share"], 0.25)
+        self.assertFalse(data["rows_capped"])
+
+    async def test_hour_grouping_uses_hourly_data_state(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {
+                "rows": [
+                    {"keys": ["2026-11-30T01:00:00-08:00"], "clicks": 0, "impressions": 21, "ctr": 0},
+                    {"keys": ["2026-11-30T00:00:00-08:00"], "clicks": 1, "impressions": 27, "ctr": 0.037},
+                ],
+                "total": {"clicks": 1, "impressions": 48, "ctr": 0.0208},
+            },
+            {"rows": [], "total": {"clicks": 9, "impressions": 900, "ctr": 0.01}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="Hour")
+        data = json.loads(result)
+        self.assertEqual(data["dimensions"], ["hour"])
+        self.assertEqual(data["rows"][0]["hour"], "2026-11-30T00:00:00-08:00")
+        bodies = _query_bodies(service)
+        self.assertTrue(all(b["dataState"] == "hourly_all" for b in bodies if b.get("dimensions")))
+        self.assertTrue(all(b["dataState"] == "all" for b in bodies if not b.get("dimensions")))
+        self.assertTrue(data["overall_by_row"])
+
+    async def test_hour_must_be_alone(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="hour,page")
+        self.assertTrue(result.isError)
+
+    async def test_dimension_names_are_case_insensitive(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [{"keys": ["/a"], "clicks": 1, "impressions": 10, "ctr": 0.1}],
+             "total": {"clicks": 1, "impressions": 10, "ctr": 0.1}},
+            {"rows": [{"keys": ["/a"], "clicks": 2, "impressions": 20, "ctr": 0.1}],
+             "total": {"clicks": 2, "impressions": 20, "ctr": 0.1}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="Page")
+        self.assertEqual(json.loads(result)["rows"][0]["page"], "/a")
+
+    async def test_rejects_branded_classification(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            grouped = await mod.get_generative_ai_performance(
+                "https://example.com/", dimensions="brandedClassification"
+            )
+            filtered = await mod.get_generative_ai_performance(
+                "https://example.com/",
+                filters='[{"dimension":"brandedClassification","operator":"equals","expression":"BRANDED"}]',
+            )
+        self.assertIn("cannot group by brandedClassification", _text(grouped))
+        self.assertIn("cannot filter by brandedClassification", _text(filtered))
+
+    async def test_overall_key_missing_gives_null_overall(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [{"keys": ["/a"], "clicks": 1, "impressions": 10, "ctr": 0.1},
+                      {"keys": ["/new"], "clicks": 1, "impressions": 5, "ctr": 0.2}],
+             "total": {"clicks": 2, "impressions": 15, "ctr": 0.133}},
+            {"rows": [{"keys": ["/a"], "clicks": 50, "impressions": 500, "ctr": 0.1}],
+             "total": {"clicks": 50, "impressions": 500, "ctr": 0.1}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="page")
+        rows = {r["page"]: r for r in json.loads(result)["rows"]}
+        self.assertEqual(rows["/a"]["ai_click_share"], 0.02)
+        self.assertIsNone(rows["/new"]["overall_clicks"])
+        self.assertIsNone(rows["/new"]["ai_click_share"])
+
+
+class TestGenerativeAiIncompleteOverall(unittest.IsolatedAsyncioTestCase):
+
+    BLOG_FILTER = '[{"dimension":"page","operator":"contains","expression":"/blog/"}]'
+
+    def _blog_by_country_service(self):
+        # Live numbers: with a /blog/ page filter, the overall country rows carried 62 of 232
+        # overall clicks (query-level data), while the AI rows carried all 96 AI clicks.
+        return _routed_service(_scoped_route(
+            {
+                "rows": [
+                    {"keys": ["usa"], "clicks": 23, "impressions": 1184, "ctr": 0.0194},
+                    {"keys": ["gbr"], "clicks": 14, "impressions": 178, "ctr": 0.0787},
+                ],
+                "total": {"clicks": 96, "impressions": 4718, "ctr": 0.0203},
+            },
+            {
+                "rows": [
+                    {"keys": ["usa"], "clicks": 38, "impressions": 1287, "ctr": 0.0295},
+                    {"keys": ["gbr"], "clicks": 4, "impressions": 43, "ctr": 0.093},
+                ],
+                "total": {"clicks": 232, "impressions": 22875, "ctr": 0.0101},
+            },
+        ))
+
+    async def test_page_combined_with_country_drops_every_row_comparison(self):
+        mod = _load_module()
+        service = self._blog_by_country_service()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", dimensions="country", filters=self.BLOG_FILTER
+            )
+        data = json.loads(result)
+        self.assertFalse(data["overall_by_row"])
+        for row in data["rows"]:  # usa included: 23/38 looked plausible but was wrong too
+            self.assertNotIn("overall_clicks", row)
+            self.assertNotIn("ai_click_share", row)
+        self.assertTrue(any("query-level data" in n for n in data["notes"]))
+        self.assertEqual(data["totals"]["ai_click_share"], round(96 / 232, 4))
+        overall_dimensioned = [
+            b for b in _query_bodies(service) if b["scope"] == "overall" and b.get("dimensions")
+        ]
+        self.assertEqual(overall_dimensioned, [])
+
+    async def test_country_filter_with_page_grouping_is_also_split(self):
+        mod = _load_module()
+        service = self._blog_by_country_service()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", dimensions="page",
+                filters='[{"dimension":"country","operator":"equals","expression":"usa"}]',
+            )
+        self.assertFalse(json.loads(result)["overall_by_row"])
+
+    async def test_sort_by_ai_click_share_on_split_slice_is_an_error(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", dimensions="page,device", sort_by="ai_click_share"
+            )
+        self.assertTrue(result.isError)
+        self.assertIn("isn't available", _text(result))
+
+    async def test_low_overall_coverage_drops_row_comparison(self):
+        # Backstop for slices the page rule doesn't name.
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [{"keys": ["usa"], "clicks": 5, "impressions": 50, "ctr": 0.1}],
+             "total": {"clicks": 5, "impressions": 50, "ctr": 0.1}},
+            {"rows": [{"keys": ["usa"], "clicks": 10, "impressions": 100, "ctr": 0.1}],
+             "total": {"clicks": 100, "impressions": 1000, "ctr": 0.1}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="country")
+        data = json.loads(result)
+        self.assertFalse(data["overall_by_row"])
+        self.assertEqual(data["overall_rows_coverage"], 0.1)
+        self.assertNotIn("overall_clicks", data["rows"][0])
+
+    async def test_coverage_uses_impressions_when_overall_has_no_clicks(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [{"keys": ["/a"], "clicks": 0, "impressions": 52, "ctr": 0}],
+             "total": {"clicks": 0, "impressions": 52, "ctr": 0}},
+            {"rows": [{"keys": ["/a"], "clicks": 0, "impressions": 100, "ctr": 0}],
+             "total": {"clicks": 0, "impressions": 400, "ctr": 0}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance(
+                "https://example.com/", dimensions="page", search_type="webMultimodal"
+            )
+        data = json.loads(result)
+        self.assertEqual(data["overall_rows_coverage"], 0.25)
+        self.assertFalse(data["overall_by_row"])
+
+    async def test_ai_above_overall_row_is_flagged(self):
+        mod = _load_module()
+        service = _routed_service(_scoped_route(
+            {"rows": [{"keys": ["/a"], "clicks": 9, "impressions": 90, "ctr": 0.1},
+                      {"keys": ["/b"], "clicks": 1, "impressions": 10, "ctr": 0.1}],
+             "total": {"clicks": 10, "impressions": 100, "ctr": 0.1}},
+            {"rows": [{"keys": ["/a"], "clicks": 5, "impressions": 900, "ctr": 0.0056},
+                      {"keys": ["/b"], "clicks": 95, "impressions": 9100, "ctr": 0.0104}],
+             "total": {"clicks": 100, "impressions": 10000, "ctr": 0.01}},
+        ))
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_generative_ai_performance("https://example.com/", dimensions="page")
+        rows = {r["page"]: r for r in json.loads(result)["rows"]}
+        self.assertTrue(rows["/a"]["overall_incomplete"])
+        self.assertIsNone(rows["/a"]["ai_click_share"])
+        self.assertNotIn("overall_incomplete", rows["/b"])
+
+
+class TestScopeOnExistingTools(unittest.IsolatedAsyncioTestCase):
+
+    async def test_advanced_generative_ai_sends_scope_and_drops_position(self):
+        mod = _load_module()
+        service = _analytics_service(
+            rows=[{"keys": ["https://example.com/a"], "clicks": 3, "impressions": 40, "ctr": 0.075}],
+            total={"clicks": 3, "impressions": 40, "ctr": 0.075},
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_advanced_search_analytics(
+                "https://example.com/", dimensions="page", scope="generativeAi"
+            )
+        data = json.loads(result)
+        self.assertEqual(data["scope"], "generativeAi")
+        self.assertNotIn("position", data["rows"][0])
+        self.assertIn("notes", data)
+        self.assertTrue(all(b.get("scope") == "generativeAi" for b in _query_bodies(service)))
+
+    async def test_advanced_default_scope_is_unchanged(self):
+        mod = _load_module()
+        service = _analytics_service(
+            rows=[{"keys": ["seo"], "clicks": 1, "impressions": 10, "ctr": 0.1, "position": 3.0}],
+            total={"clicks": 1, "impressions": 10, "ctr": 0.1, "position": 3.0},
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_advanced_search_analytics("https://example.com/")
+        data = json.loads(result)
+        self.assertEqual(data["rows"][0]["position"], 3.0)
+        self.assertTrue(all("scope" not in b for b in _query_bodies(service)))
+
+    async def test_advanced_generative_ai_rejects_query_dimension(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_advanced_search_analytics(
+                "https://example.com/", dimensions="query", scope="generativeAi"
+            )
+        self.assertTrue(result.isError)
+        self.assertIn("cannot group by query", _text(result))
+
+    async def test_advanced_generative_ai_rejects_position_sort(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_advanced_search_analytics(
+                "https://example.com/", dimensions="page", scope="generativeAi", sort_by="position"
+            )
+        self.assertTrue(result.isError)
+        self.assertIn("no position", _text(result))
+
+    async def test_advanced_generative_ai_defaults_to_page(self):
+        mod = _load_module()
+        service = _analytics_service(
+            rows=[{"keys": ["https://example.com/a"], "clicks": 3, "impressions": 40, "ctr": 0.075}],
+            total={"clicks": 3, "impressions": 40, "ctr": 0.075},
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_advanced_search_analytics("https://example.com/", scope="generativeAi")
+        self.assertEqual(json.loads(result)["dimensions"], ["page"])
+
+    async def test_scope_aliases_resolve(self):
+        mod = _load_module()
+        for alias in ("GENERATIVE_AI", "generative-ai", "GenerativeAI"):
+            with self.subTest(alias=alias):
+                self.assertEqual(mod._resolve_scope(alias), ("generativeAi", None))
+        self.assertEqual(mod._resolve_scope(None), ("overall", None))
+
+    async def test_compare_before_ai_data_start_mentions_it(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.compare_search_periods(
+                "https://example.com/", "2026-04-01", "2026-04-30", "2026-03-01", "2026-03-31",
+                scope="generativeAi",
+            )
+        self.assertIn("starts on 2026-05-18", result)
+
+    async def test_invalid_scope_is_an_error(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+            result = await mod.get_advanced_search_analytics("https://example.com/", scope="ai-only")
+        self.assertTrue(result.isError)
+        self.assertIn("Invalid scope", _text(result))
+
+    async def test_compare_generative_ai_defaults_to_page(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {
+            "rows": [{"keys": ["https://example.com/a"], "clicks": 4, "impressions": 40, "ctr": 0.1}]
+        })
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.compare_search_periods(
+                "https://example.com/", "2026-11-01", "2026-11-30", "2026-10-01", "2026-10-31",
+                scope="generativeAi",
+            )
+        data = json.loads(result)
+        self.assertEqual(data["scope"], "generativeAi")
+        self.assertEqual(data["dimensions"], ["page"])
+        self.assertIsNone(data["comparison"][0]["p1_position"])
+        bodies = _query_bodies(service)
+        self.assertTrue(all(b["scope"] == "generativeAi" and b["dimensions"] == ["page"] for b in bodies))
+
+    async def test_compare_default_still_groups_by_query(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {
+            "rows": [{"keys": ["seo"], "clicks": 4, "impressions": 40, "ctr": 0.1, "position": 2.0}]
+        })
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.compare_search_periods(
+                "https://example.com/", "2026-11-01", "2026-11-30", "2026-10-01", "2026-10-31",
+            )
+        data = json.loads(result)
+        self.assertEqual(data["dimensions"], ["query"])
+        self.assertTrue(all("scope" not in b for b in _query_bodies(service)))
+
+    async def test_compare_warns_when_period_predates_ai_data(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {
+            "rows": [{"keys": ["/a"], "clicks": 4, "impressions": 40, "ctr": 0.1}]
+        })
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.compare_search_periods(
+                "https://example.com/", "2026-06-01", "2026-06-30", "2026-04-01", "2026-04-30",
+                scope="generativeAi",
+            )
+        self.assertTrue(any("2026-05-18" in w for w in json.loads(result)["warnings"]))
+
+
 if __name__ == "__main__":
     unittest.main()

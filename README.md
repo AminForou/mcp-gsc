@@ -57,9 +57,10 @@ See the full version history in the [Changelog](#changelog) below.
 | `get_site_details` | Details about a specific site | Site URL |
 | `get_search_analytics` | Top queries and pages with clicks, impressions, CTR, position | Site URL, time period |
 | `get_performance_overview` | Summary of site performance | Site URL, time period |
-| `compare_search_periods` | Compare performance between two time periods | Site URL, two date ranges |
+| `compare_search_periods` | Compare performance between two time periods (`scope=generativeAi` for AI features only) | Site URL, two date ranges |
 | `get_search_by_page_query` | Search terms driving traffic to a specific page | Site URL, page URL |
-| `get_advanced_search_analytics` | Analytics with filters by country, device, query, page | Site URL |
+| `get_advanced_search_analytics` | Analytics with filters by country, device, query, page (`scope=generativeAi` for AI features only) | Site URL |
+| `get_generative_ai_performance` | Clicks, impressions and CTR from AI Overviews and AI Mode (or Discover AI features) by page, country, device or date, with the share of overall traffic they represent | Site URL |
 | `diagnose_traffic_drop` | One-call drop diagnosis: totals change, the day clicks stepped down, top losing pages and queries, index check on the biggest losers | Site URL |
 | `inspect_url_enhanced` | Detailed crawl/index status for a URL | Site URL, page URL |
 | `batch_url_inspection` | Inspect up to 10 URLs at once | Site URL, list of URLs |
@@ -69,7 +70,7 @@ See the full version history in the [Changelog](#changelog) below.
 | `manage_sitemaps` | Submit or delete sitemaps | Site URL, action |
 | `reauthenticate` | Re-run the OAuth browser login (switch accounts) | Nothing |
 
-*Ask your AI assistant to "call get_capabilities" for the full list of all 22 tools.*
+*Ask your AI assistant to "call get_capabilities" for the full list of all 23 tools.*
 
 Analytics results also include two context fields:
 
@@ -372,6 +373,7 @@ After installing, configure your credentials (see Step 1 above) then use the bun
 | `inspect_url_enhanced` | "Do a comprehensive inspection of mywebsite.com/landing-page and give me actionable recommendations." |
 | `compare_search_periods` | "Compare my site's performance between January and February. What queries improved the most?" |
 | `get_advanced_search_analytics` | "Analyze queries with high impressions but positions below 10, filtered to mobile traffic in the US only." |
+| `get_generative_ai_performance` | "How much of my traffic comes from AI Overviews and AI Mode, and which pages get the most AI clicks?" |
 
 ---
 
@@ -515,6 +517,14 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### [Unreleased] — December 2026
+
+New:
+- Generative AI performance data, from the Search Analytics API `scope` parameter Google added on 2026-12-09. Covers AI Overviews and AI Mode in Search (`web`, `webMultimodal`) and AI features in Discover; data starts 2026-05-18.
+- New `get_generative_ai_performance` tool: AI clicks, impressions and CTR, totals or by page, country, device, date or hour. With `compare_to_overall` (default) it also returns the overall numbers for the same slice and `ai_click_share`, `ai_impression_share` and `ai_ctr_vs_overall`. Totals always come from a query without dimensions, and a date or hour trend is never cut by `row_limit`. Per-row overall numbers are left out (`overall_by_row: false`, with a note) when Google's overall breakdown is incomplete: always when page is combined with country or device, since Google serves that breakdown from query-level data that drops anonymized queries, and whenever the overall rows carry less than 95% of the overall total.
+- `get_advanced_search_analytics` and `compare_search_periods` take `scope` (`overall` by default, or `generativeAi`). With `generativeAi`, rows have no position, grouping or filtering by query, search appearance or branded classification returns a clear error instead of an API 400, and both tools group by page unless told otherwise.
+- `get_advanced_search_analytics` documents `WEBMULTIMODAL` as a search type.
 
 ### [0.5.0] — December 2026
 
