@@ -2,9 +2,9 @@
   "manifest_version": "0.4",
   "name": "mcp-search-console",
   "display_name": "Google Search Console (mcp-gsc)",
-  "version": "0.5.0",
-  "description": "Query Google Search Console from Claude: search analytics, URL inspection, indexing checks, and sitemaps.",
-  "long_description": "Connects Claude to your Google Search Console properties. Ask about clicks, impressions, CTR, and position by query, page, country, or device; compare periods; inspect URLs and indexing; and manage sitemaps.\n\nSign in with your own Google OAuth client file (a browser window opens on first use) or a service account key. Write tools are off unless you enable them, and every write supports a dry run.\n\nWant zero setup plus GA4, Google Ads, SERP, and keyword data? See the hosted Advanced GSC MCP at https://www.advancedgsc.com/mcp",
+  "version": "0.6.0",
+  "description": "Query Google Search Console from Claude: search analytics, AI Overviews and AI Mode performance, creator profiles, URL inspection, indexing checks, and sitemaps.",
+  "long_description": "Connects Claude to your Google Search Console properties. Ask about clicks, impressions, CTR, and position by query, page, country, or device; see how much traffic comes from AI Overviews, AI Mode and Discover AI features; report on your YouTube, Instagram, TikTok and X creator profiles; compare periods; inspect URLs and indexing; and manage sitemaps.\n\nSign in with your own Google OAuth client file (a browser window opens on first use) or a service account key. Write tools are off unless you enable them, and every write supports a dry run.\n\nWant zero setup plus GA4, Google Ads, SERP, and keyword data? See the hosted Advanced GSC MCP at https://www.advancedgsc.com/mcp",
   "author": {
     "name": "Amin Foroutan",
     "email": "aio@aminforoutan.com",
@@ -68,6 +68,6 @@
       "python": ">=3.11"
     }
   },
-  "keywords": ["google search console", "seo", "search analytics", "indexing", "sitemaps"],
+  "keywords": ["google search console", "seo", "search analytics", "ai overviews", "ai mode", "indexing", "sitemaps"],
   "license": "MIT"
 }

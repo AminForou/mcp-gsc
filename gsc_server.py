@@ -26,12 +26,15 @@ if sys.version_info < (3, 11):
 from platformdirs import user_config_dir
 
 import google.auth
+import google.auth.credentials
+import google_auth_httplib2
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import build_http
 
 # Suppress the noisy file_cache warning from google-api-python-client.
 # Some MCP hosts (e.g. GitHub Copilot CLI) treat any stderr output as a
@@ -492,7 +495,15 @@ async def _execute(request):
     The batch helpers (``_inspect_single_url`` / ``_check_indexing_single_url``)
     do NOT use this: they are synchronous functions already dispatched to worker
     threads, each building its own service instance.
+
+    Tools run several of these at once against one service, and httplib2 connections
+    are not thread-safe (concurrent requests on a shared one fail with SSL errors).
+    Each call therefore gets its own connection, authorized with the same credentials.
     """
+    credentials = getattr(getattr(request, "http", None), "credentials", None)
+    if isinstance(credentials, google.auth.credentials.Credentials):
+        http = google_auth_httplib2.AuthorizedHttp(credentials, http=build_http())
+        return await asyncio.to_thread(request.execute, http=http)
     return await asyncio.to_thread(request.execute)
 
 
@@ -607,6 +618,178 @@ def _freshness(settled_through: Optional[str], data_state: str, end_date: str) -
     }
 
 
+def _round_position(row: Dict[str, Any]) -> Optional[float]:
+    """Average position rounded to 1 decimal, or None when Google returns none.
+
+    AI performance (scope generativeAi), Discover and Google News rows have no
+    position. Reporting 0 there would read as a perfect ranking.
+    """
+    position = row.get("position")
+    return round(position, 1) if position is not None else None
+
+
+def _norm_key(value: str) -> str:
+    return value.lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
+# Search Analytics `type` values. Keys are normalised user input (_norm_key).
+_SEARCH_TYPES = {
+    "web": "web",
+    "image": "image",
+    "video": "video",
+    "news": "news",
+    "discover": "discover",
+    "googlenews": "googleNews",
+    "webmultimodal": "webMultimodal",
+}
+SEARCH_TYPE_OPTIONS = "WEB, IMAGE, VIDEO, NEWS, DISCOVER, GOOGLE_NEWS, WEB_MULTIMODAL"
+
+
+def _resolve_search_type(value: Optional[str]) -> Optional[str]:
+    """API ``type`` for a search type name (case, ``_``, ``-`` and spaces ignored), or None if unknown."""
+    return _SEARCH_TYPES.get(_norm_key(value or "web"))
+
+
+def _search_type_error(value: str) -> CallToolResult:
+    return _tool_error(f"Unknown search_type '{value}'. Use one of: {SEARCH_TYPE_OPTIONS}.")
+
+
+_SCOPES = {"overall": "overall", "generativeai": "generativeAi", "ai": "generativeAi"}
+
+
+def _resolve_scope(value: Optional[str]) -> Optional[str]:
+    """API ``scope`` for "overall" or "generative_ai" (also "generativeAi", "ai"), or None if unknown."""
+    return _SCOPES.get(_norm_key(value or "overall"))
+
+
+AI_DATA_START = "2026-05-18"  # first day of generative AI performance data
+_AI_SEARCH_TYPES = ("web", "webMultimodal", "discover")
+_AI_DIMENSIONS = ("page", "country", "device", "date")
+_AI_FILTER_DIMENSIONS = ("page", "country", "device")
+AI_NO_POSITION_NOTE = (
+    "Google reports AI performance without average position and without queries, "
+    "so there is no position or query data for AI features."
+)
+
+
+def _validate_ai_scope(api_type: str, dimensions: List[str], filters: List[Dict[str, Any]]) -> Optional[str]:
+    """Error message for a request the generativeAi scope rejects, or None if it is valid."""
+    if api_type not in _AI_SEARCH_TYPES:
+        return (
+            f"AI performance is only available for search types WEB, WEB_MULTIMODAL and DISCOVER, "
+            f"not {api_type}."
+        )
+    bad_dimensions = [d for d in dimensions if d not in _AI_DIMENSIONS]
+    if bad_dimensions:
+        return (
+            f"AI performance cannot be grouped by {', '.join(bad_dimensions)}. Google reports it by "
+            f"page, country, device and date only (no queries), e.g. dimensions='page'."
+        )
+    bad_filters = sorted({str(f.get("dimension")) for f in filters if f.get("dimension") not in _AI_FILTER_DIMENSIONS})
+    if bad_filters:
+        return (
+            f"AI performance cannot be filtered by {', '.join(bad_filters)}. "
+            f"Filter by page, country or device instead."
+        )
+    return None
+
+
+def _ai_date_note(start_date: str) -> Optional[str]:
+    """Note for a window that starts before AI performance data exists."""
+    if start_date < AI_DATA_START:
+        return (
+            f"AI performance data starts on {AI_DATA_START}. Days before that have no AI data, "
+            f"so AI numbers here only cover {AI_DATA_START} onward."
+        )
+    return None
+
+
+_DEVICES = ("DESKTOP", "MOBILE", "TABLET")
+
+
+def _filter_group(
+    filters: List[Dict[str, Any]], countries: Optional[str], devices: Optional[str]
+) -> tuple:
+    """One ``dimensionFilterGroups`` entry: AND ``filters`` plus OR lists of countries and devices.
+
+    Returns ``(group or None, error or None)``. Google rejects a dimension that appears
+    in both ``filters`` and ``filterLists``.
+    """
+    country_list = [c.strip().lower() for c in (countries or "").split(",") if c.strip()]
+    device_list = [d.strip().upper() for d in (devices or "").split(",") if d.strip()]
+    bad_countries = [c for c in country_list if len(c) != 3 or not c.isalpha()]
+    if bad_countries:
+        return None, (
+            f"Invalid country code {', '.join(bad_countries)}. Countries use 3-letter ISO 3166-1 "
+            f"alpha-3 codes, e.g. usa, gbr, can."
+        )
+    bad_devices = [d for d in device_list if d not in _DEVICES]
+    if bad_devices:
+        return None, f"Invalid device {', '.join(bad_devices)}. Use DESKTOP, MOBILE or TABLET."
+    filter_lists = []
+    if country_list:
+        filter_lists.append({"dimension": "country", "expressions": country_list})
+    if device_list:
+        filter_lists.append({"dimension": "device", "expressions": device_list})
+    clash = sorted({fl["dimension"] for fl in filter_lists} & {f.get("dimension") for f in filters})
+    if clash:
+        names = {"country": "countries", "device": "devices"}
+        return None, (
+            f"{' and '.join(clash)} is set both in a filter and in "
+            f"{' and '.join(names[c] for c in clash)}. Use one or the other."
+        )
+    group: Dict[str, Any] = {}
+    if filters:
+        group["filters"] = filters
+    if filter_lists:
+        group["filterLists"] = filter_lists
+    return (group or None), None
+
+
+PLATFORM_PREFIX = "sc-creator-profile:"
+_PLATFORM_NAMES = {"youtube": "YouTube", "instagram": "Instagram", "tiktok": "TikTok", "x": "X", "twitter": "X"}
+
+
+def _is_platform_property(site_url: Optional[str]) -> bool:
+    """True for a platform property (a YouTube, Instagram, TikTok or X profile)."""
+    return (site_url or "").startswith(PLATFORM_PREFIX)
+
+
+def _property_info(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Property type, plus platform, handle and a readable name for platform properties.
+
+    Uses the ``platformProperty`` object from sites.list / sites.get. The URL is not a
+    reliable source: X profiles use twitter.com and YouTube uses a channel ID.
+    """
+    site_url = entry.get("siteUrl", "")
+    platform_property = entry.get("platformProperty")
+    if not platform_property and not _is_platform_property(site_url):
+        return {"property_type": "domain" if site_url.startswith("sc-domain:") else "url_prefix"}
+    platform_property = platform_property or {}
+    raw_platform = platform_property.get("platform") or ""
+    platform = _PLATFORM_NAMES.get(raw_platform.lower(), raw_platform or None)
+    handle = platform_property.get("handle")
+    label = f"@{handle}" if handle else site_url[len(PLATFORM_PREFIX):]
+    return {
+        "property_type": "platform",
+        "platform": platform,
+        "handle": handle,
+        "display_name": f"{platform or 'Platform'} {label}",
+    }
+
+
+def _platform_guard(site_url: str, feature: str) -> Optional[CallToolResult]:
+    """Tool error for a feature the API does not offer on platform properties, else None."""
+    if not _is_platform_property(site_url):
+        return None
+    return _tool_error(
+        f"Not available for platform properties (YouTube, Instagram, TikTok, X): {feature}. "
+        f"{site_url} is a platform property. Search and AI performance work: use "
+        f"get_search_analytics, get_performance_overview, get_advanced_search_analytics or "
+        f"get_ai_performance."
+    )
+
+
 @mcp.tool()
 async def get_capabilities() -> str:
     """
@@ -638,15 +821,18 @@ Authentication:
   - reauthenticate: Open browser OAuth login window. Call this if you see auth errors.
 
 Properties:
-  - list_properties: List all GSC sites/properties you have access to (start here)
+  - list_properties: List all GSC properties you have access to (start here). Includes
+    platform properties (YouTube, Instagram, TikTok, X profiles, "sc-creator-profile:..."),
+    which support search and AI performance but not sitemaps or URL inspection.
   - get_site_details: Get verification and ownership details for a site
 
 Analytics & Reporting:
   - get_search_analytics: Top queries and pages with clicks, impressions, CTR, position
   - get_performance_overview: Summary of site performance for a time period
-  - compare_search_periods: Compare performance between two time periods
+  - get_ai_performance: Performance in AI Overviews, AI Mode and Discover AI features vs overall, by page, country, device or date
+  - compare_search_periods: Compare performance between two time periods (also AI performance with scope=generative_ai)
   - get_search_by_page_query: Search terms driving traffic to a specific page
-  - get_advanced_search_analytics: Advanced filtering by country, device, query, page
+  - get_advanced_search_analytics: Advanced filtering by country, device, query, page; search types incl. WEB_MULTIMODAL; scope=generative_ai for AI features
   - diagnose_traffic_drop: One-call drop diagnosis: totals change, step-down day, losing pages/queries, index check
 
 URL Inspection & Indexing:
@@ -669,21 +855,19 @@ Destructive (disabled by default, set GSC_ALLOW_DESTRUCTIVE=true to enable):
 async def list_properties() -> str:
     """
     List all Google Search Console (GSC) properties and sites the user has access to.
-    Use this to see all verified sites, domain properties, and URL-prefix properties
-    in the connected Google Search Console account. Always call this first to get the
-    exact site_url needed for other tools.
+    Use this to see all verified sites, domain properties, URL-prefix properties and
+    platform properties (YouTube, Instagram, TikTok and X profiles) in the connected
+    Google Search Console account. Always call this first to get the exact site_url
+    needed for other tools.
+
+    Each property has a property_type: domain, url_prefix or platform. Platform
+    properties also carry platform, handle and display_name (e.g. "YouTube @name");
+    their site_url starts with "sc-creator-profile:". They support search and AI
+    performance, but not sitemaps or URL inspection.
     """
     try:
         service = get_gsc_service()
         site_list = await _execute(service.sites().list())
-
-        # site_list is typically something like:
-        # {
-        #   "siteEntry": [
-        #       {"siteUrl": "...", "permissionLevel": "..."},
-        #       ...
-        #   ]
-        # }
         sites = site_list.get("siteEntry", [])
 
         if not sites:
@@ -695,6 +879,7 @@ async def list_properties() -> str:
                 {
                     "site_url": site.get("siteUrl", "Unknown"),
                     "permission_level": site.get("permissionLevel", "Unknown"),
+                    **_property_info(site),
                 }
                 for site in sites
             ],
@@ -714,6 +899,9 @@ async def add_site(site_url: str, dry_run: bool = False) -> str:
         dry_run: Return the exact request without sending it. Call with dry_run=true first and
                  confirm with the user before sending.
     """
+    guard = _platform_guard(site_url, "adding properties through the API")
+    if guard:
+        return guard
     return await _guarded_write(
         "add_site", {"site_url": site_url}, dry_run, "PUT", _site_path(site_url),
         lambda: _add_site(site_url),
@@ -784,6 +972,9 @@ async def delete_site(site_url: str, dry_run: bool = False) -> str:
         dry_run: Return the exact request without sending it. Call with dry_run=true first and
                  confirm with the user before sending.
     """
+    guard = _platform_guard(site_url, "removing properties through the API")
+    if guard:
+        return guard
     return await _guarded_write(
         "delete_site", {"site_url": site_url}, dry_run, "DELETE", _site_path(site_url),
         lambda: _delete_site(site_url),
@@ -843,8 +1034,9 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
     Get search analytics data for a specific property.
     
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com"). Domain properties cover all subdomains — use the
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         days: Number of days to look back (default: 28)
         dimensions: Dimensions to group by (default: query). Options: query, page, device, country, date
@@ -888,7 +1080,7 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             entry["clicks"] = row.get("clicks", 0)
             entry["impressions"] = row.get("impressions", 0)
             entry["ctr"] = round(row.get("ctr", 0), 4)
-            entry["position"] = round(row.get("position", 0), 1)
+            entry["position"] = _round_position(row)
             rows.append(entry)
 
         result = {
@@ -916,10 +1108,12 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
 async def get_site_details(site_url: str) -> str:
     """
     Get detailed information about a specific Search Console property.
+    For platform properties it also returns platform, handle and display_name.
     
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com"). Domain properties cover all subdomains — use the
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
     """
     try:
@@ -931,6 +1125,7 @@ async def get_site_details(site_url: str) -> str:
         result = {
             "site_url": site_url,
             "permission_level": site_info.get("permissionLevel", "Unknown"),
+            **_property_info({"siteUrl": site_url, **site_info}),
         }
 
         if "siteVerificationInfo" in site_info:
@@ -962,6 +1157,9 @@ async def get_sitemaps(site_url: str) -> str:
                   "sc-domain:example.com"). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
     """
+    guard = _platform_guard(site_url, "sitemaps")
+    if guard:
+        return guard
     try:
         service = get_gsc_service()
         
@@ -1062,6 +1260,9 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         page_url: The specific URL to inspect
     """
+    guard = _platform_guard(site_url, "URL inspection")
+    if guard:
+        return guard
     try:
         service = get_gsc_service()
         
@@ -1172,6 +1373,9 @@ async def batch_url_inspection(site_url: str, urls: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         urls: List of URLs to inspect, one per line
     """
+    guard = _platform_guard(site_url, "URL inspection")
+    if guard:
+        return guard
     try:
         # Validate auth once up front. This also refreshes the OAuth token a single
         # time so the concurrent workers below reuse it without racing on token.json.
@@ -1274,6 +1478,9 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         urls: List of URLs to check, one per line
     """
+    guard = _platform_guard(site_url, "URL inspection")
+    if guard:
+        return guard
     try:
         # Validate auth once up front (also refreshes the token so the concurrent
         # workers below reuse it without racing on token.json).
@@ -1343,8 +1550,9 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
     Get a performance overview for a specific property.
     
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com"). Domain properties cover all subdomains — use the
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         days: Number of days to look back (default: 28)
     """
@@ -1387,7 +1595,7 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
             "clicks": totals_row.get("clicks", 0),
             "impressions": totals_row.get("impressions", 0),
             "ctr": round(totals_row.get("ctr", 0), 4),
-            "position": round(totals_row.get("position", 0), 1),
+            "position": _round_position(totals_row),
         }
 
         daily_trend = []
@@ -1399,7 +1607,7 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
                     "clicks": row.get("clicks", 0),
                     "impressions": row.get("impressions", 0),
                     "ctr": round(row.get("ctr", 0), 4),
-                    "position": round(row.get("position", 0), 1),
+                    "position": _round_position(row),
                 })
 
         return json.dumps({
@@ -1433,19 +1641,26 @@ async def get_advanced_search_analytics(
     filter_operator: str = "contains", 
     filter_expression: str | None = None,
     filters: str | None = None,
-    data_state: str | None = None
+    data_state: str | None = None,
+    scope: str = "overall",
+    countries: str | None = None,
+    devices: str | None = None,
 ) -> str:
     """
     Get advanced search analytics data with sorting, filtering, and pagination.
     
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com"). Domain properties cover all subdomains — use the
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         start_date: Start date in YYYY-MM-DD format (defaults to 28 days ago)
         end_date: End date in YYYY-MM-DD format (defaults to today)
         dimensions: Dimensions to group by, comma-separated (e.g., "query,page,device")
-        search_type: Type of search results (WEB, IMAGE, VIDEO, NEWS, DISCOVER)
+        search_type: Type of search results: WEB, IMAGE, VIDEO, NEWS (the News tab), DISCOVER,
+                 GOOGLE_NEWS (the Google News app and news.google.com) or WEB_MULTIMODAL
+                 (Google Lens, Circle to Search and image uploads). Discover and Google News
+                 rows have no position (null).
         row_limit: Maximum number of rows to return (max 25000)
         start_row: Starting row for pagination
         sort_by: Metric to sort by (clicks, impressions, ctr, position). Applied
@@ -1462,8 +1677,24 @@ async def get_advanced_search_analytics(
                  Example: [{"dimension":"country","operator":"equals","expression":"usa"},
                            {"dimension":"device","operator":"equals","expression":"MOBILE"}]
         data_state: Data freshness — "all" (default, matches GSC dashboard) or "final" (confirmed data only, 2-3 day lag)
+        scope: "overall" (default) or "generative_ai" for performance in Google's generative AI
+               features only (AI Overviews and AI Mode in Search, AI features in Discover).
+               generative_ai works with search types WEB, WEB_MULTIMODAL and DISCOVER, groups by
+               page, country, device and date only (no query), returns no position, and has data
+               from 2026-05-18. For AI vs overall in one call, use get_ai_performance.
+        countries: Comma-separated 3-letter country codes matched with OR, e.g. "usa,gbr,can".
+                   Cannot be combined with a country filter.
+        devices: Comma-separated devices matched with OR (DESKTOP, MOBILE, TABLET).
+                 Cannot be combined with a device filter.
     """
     try:
+        api_type = _resolve_search_type(search_type)
+        if api_type is None:
+            return _search_type_error(search_type)
+        api_scope = _resolve_scope(scope)
+        if api_scope is None:
+            return _tool_error(f"Unknown scope '{scope}'. Use 'overall' or 'generative_ai'.")
+
         service = get_gsc_service()
         
         # Calculate date range if not provided
@@ -1491,9 +1722,11 @@ async def get_advanced_search_analytics(
             "dimensions": dimension_list,
             "rowLimit": effective_row_limit,  # Cap at API maximum
             "startRow": start_row,
-            "searchType": search_type.upper(),
+            "type": api_type,
             "dataState": resolved_data_state
         }
+        if api_scope == "generativeAi":
+            request["scope"] = api_scope
         
         # Sorting is applied client-side below. The Search Analytics query API has no
         # orderBy field (it always returns rows sorted by clicks descending), so an
@@ -1514,16 +1747,29 @@ async def get_advanced_search_analytics(
                         "Each filter object must have 'dimension', 'operator', and 'expression' keys. "
                         f"Invalid filter: {f}"
                     )
-            request["dimensionFilterGroups"] = [{"filters": filter_list}]
             active_filters = filter_list
         elif filter_dimension and filter_expression:
-            single_filter = {
+            active_filters = [{
                 "dimension": filter_dimension,
                 "operator": filter_operator,
                 "expression": filter_expression
-            }
-            request["dimensionFilterGroups"] = [{"filters": [single_filter]}]
-            active_filters = [single_filter]
+            }]
+        group, error = _filter_group(active_filters, countries, devices)
+        if error:
+            return _tool_error(error)
+        if group:
+            request["dimensionFilterGroups"] = [group]
+        filter_lists = (group or {}).get("filterLists", [])
+
+        notes = []
+        if api_scope == "generativeAi":
+            error = _validate_ai_scope(api_type, dimension_list, active_filters)
+            if error:
+                return _tool_error(error)
+            notes.append(AI_NO_POSITION_NOTE)
+            date_note = _ai_date_note(start_date)
+            if date_note:
+                notes.append(date_note)
         
         (response, total_response), settled = await asyncio.gather(
             _query_with_total(service, site_url, request),
@@ -1536,14 +1782,19 @@ async def get_advanced_search_analytics(
                 f"Parameters used:\n"
                 f"- Date range: {start_date} to {end_date}\n"
                 f"- Dimensions: {dimensions}\n"
-                f"- Search type: {search_type}\n"
+                f"- Search type: {api_type}\n"
+                f"- Scope: {'generative_ai' if api_scope == 'generativeAi' else 'overall'}\n"
             )
-            if active_filters:
+            if active_filters or filter_lists:
                 no_data_msg += "- Filters:\n"
                 for f in active_filters:
                     no_data_msg += f"    {f['dimension']} {f['operator']} '{f['expression']}'\n"
+                for fl in filter_lists:
+                    no_data_msg += f"    {fl['dimension']} in {', '.join(fl['expressions'])}\n"
             else:
                 no_data_msg += "- No filter applied\n"
+            for note in notes[1:]:
+                no_data_msg += f"\nNote: {note}\n"
             return no_data_msg
         
         rows = []
@@ -1554,7 +1805,7 @@ async def get_advanced_search_analytics(
             entry["clicks"] = row.get("clicks", 0)
             entry["impressions"] = row.get("impressions", 0)
             entry["ctr"] = round(row.get("ctr", 0), 4)
-            entry["position"] = round(row.get("position", 0), 1)
+            entry["position"] = _round_position(row)
             rows.append(entry)
 
         # Sort the returned rows client-side. Google only sorts by clicks descending
@@ -1563,13 +1814,17 @@ async def get_advanced_search_analytics(
         valid_sort_metrics = ("clicks", "impressions", "ctr", "position")
         if sort_by in valid_sort_metrics:
             reverse = sort_direction.lower() != "ascending"
-            rows.sort(key=lambda r: r.get(sort_by, 0), reverse=reverse)
+            # Rows without a value (position on AI, Discover and News rows) go last either way.
+            present = [r for r in rows if r.get(sort_by) is not None]
+            present.sort(key=lambda r: r[sort_by], reverse=reverse)
+            rows = present + [r for r in rows if r.get(sort_by) is None]
 
         has_more = len(response.get("rows", [])) == effective_row_limit
         result = {
             "site_url": site_url,
             "date_range": {"start": start_date, "end": end_date},
-            "search_type": search_type,
+            "search_type": api_type,
+            "scope": "generative_ai" if api_scope == "generativeAi" else "overall",
             "dimensions": dimension_list,
             "filters_applied": active_filters,
             "pagination": {
@@ -1580,6 +1835,10 @@ async def get_advanced_search_analytics(
             },
             "freshness": _freshness(settled, resolved_data_state, end_date),
         }
+        if filter_lists:
+            result["filter_lists"] = filter_lists
+        if notes:
+            result["notes"] = notes
         coverage = _coverage(response["rows"], total_response, dimension_list)
         if coverage:
             result["coverage"] = coverage
@@ -1605,7 +1864,11 @@ async def compare_search_periods(
     period2_start: str,
     period2_end: str,
     dimensions: str = "query",
-    limit: int = 10
+    limit: int = 10,
+    search_type: str = "WEB",
+    scope: str = "overall",
+    countries: str | None = None,
+    devices: str | None = None,
 ) -> str:
     """
     Compare search analytics data between two time periods.
@@ -1625,8 +1888,9 @@ async def compare_search_periods(
     in beyond_row_limit_items instead of being ranked.
 
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com"). Domain properties cover all subdomains — use the
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         period1_start: Start date for period 1 / the analyzed period (YYYY-MM-DD)
         period1_end: End date for period 1 / the analyzed period (YYYY-MM-DD)
@@ -1634,21 +1898,48 @@ async def compare_search_periods(
         period2_end: End date for period 2 / the baseline period (YYYY-MM-DD)
         dimensions: Dimensions to group by (default: query)
         limit: Number of top results to compare (default: 10)
+        search_type: WEB (default), IMAGE, VIDEO, NEWS, DISCOVER, GOOGLE_NEWS or WEB_MULTIMODAL
+        scope: "overall" (default) or "generative_ai" to compare performance in Google's
+               generative AI features (AI Overviews, AI Mode, Discover AI features). With
+               generative_ai, group by page, country, device or date (no query); positions are
+               null, and data starts 2026-05-18.
+        countries: Comma-separated 3-letter country codes matched with OR, e.g. "usa,gbr"
+        devices: Comma-separated devices matched with OR (DESKTOP, MOBILE, TABLET)
     """
     try:
-        service = get_gsc_service()
-        
+        api_type = _resolve_search_type(search_type)
+        if api_type is None:
+            return _search_type_error(search_type)
+        api_scope = _resolve_scope(scope)
+        if api_scope is None:
+            return _tool_error(f"Unknown scope '{scope}'. Use 'overall' or 'generative_ai'.")
+
         # Parse dimensions
         dimension_list = [d.strip() for d in dimensions.split(",")]
+        group, error = _filter_group([], countries, devices)
+        if error:
+            return _tool_error(error)
+        if api_scope == "generativeAi":
+            error = _validate_ai_scope(api_type, dimension_list, [])
+            if error:
+                return _tool_error(error)
+
+        service = get_gsc_service()
         
         def period_request(start, end):
-            return {
+            body = {
                 "startDate": start,
                 "endDate": end,
                 "dimensions": dimension_list,
                 "rowLimit": COMPARE_ROW_LIMIT,
                 "dataState": DATA_STATE,
+                "type": api_type,
             }
+            if api_scope == "generativeAi":
+                body["scope"] = api_scope
+            if group:
+                body["dimensionFilterGroups"] = [group]
+            return body
 
         period1_response, period2_response, settled = await asyncio.gather(
             _execute(service.searchanalytics().query(siteUrl=site_url, body=period_request(period1_start, period1_end))),
@@ -1761,9 +2052,22 @@ async def compare_search_periods(
                 f"the {COMPARE_ROW_LIMIT:,}-row API limit, so their change is unknown. They are "
                 f"left out of the ranking. Narrow the date range or add a filter to include them."
             )
+        if api_scope == "generativeAi":
+            early = [name for name, start in (("Period 1", period1_start), ("Period 2", period2_start))
+                     if start < AI_DATA_START]
+            if early:
+                warnings.append(
+                    f"{' and '.join(early)} {'starts' if len(early) == 1 else 'start'} before "
+                    f"{AI_DATA_START}, when AI performance data begins, so the days before it count "
+                    f"as zero and the comparison is not like for like. Start both periods on or after "
+                    f"{AI_DATA_START}."
+                )
 
         return json.dumps({
             "site_url": site_url,
+            "search_type": api_type,
+            "scope": "generative_ai" if api_scope == "generativeAi" else "overall",
+            "filter_lists": (group or {}).get("filterLists", []),
             "period1": {"start": period1_start, "end": period1_end, "rows_capped": period1_capped,
                         "freshness": period1_freshness},
             "period2": {"start": period2_start, "end": period2_end, "rows_capped": period2_capped,
@@ -1780,6 +2084,195 @@ async def compare_search_periods(
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error comparing search periods: {str(e)}")
 
+
+def _ai_vs_overall(ai_row: Optional[Dict[str, Any]], overall_row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """AI and overall metrics side by side, with the AI share. Overall fields are None when unknown."""
+    ai_row = ai_row or {}
+    ai_clicks, ai_impressions = ai_row.get("clicks", 0), ai_row.get("impressions", 0)
+    result: Dict[str, Any] = {
+        "ai_clicks": ai_clicks,
+        "ai_impressions": ai_impressions,
+        "ai_ctr": round(ai_row.get("ctr", 0), 4),
+        "overall_clicks": None,
+        "overall_impressions": None,
+        "overall_ctr": None,
+        "ai_share_clicks": None,
+        "ai_share_impressions": None,
+    }
+    if overall_row is not None:
+        clicks, impressions = overall_row.get("clicks", 0), overall_row.get("impressions", 0)
+        result.update({
+            "overall_clicks": clicks,
+            "overall_impressions": impressions,
+            "overall_ctr": round(overall_row.get("ctr", 0), 4),
+            "ai_share_clicks": round(ai_clicks / clicks, 4) if clicks else None,
+            "ai_share_impressions": round(ai_impressions / impressions, 4) if impressions else None,
+        })
+    return result
+
+
+_AI_SURFACES = {"web": "web", "web_multimodal": "webMultimodal", "discover": "discover"}
+
+
+@mcp.tool()
+async def get_ai_performance(
+    site_url: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    days: int = 28,
+    dimensions: str = "",
+    search_type: str = "WEB",
+    countries: str | None = None,
+    devices: str | None = None,
+    row_limit: int = 100,
+) -> str:
+    """
+    How a property performs in Google's generative AI features (AI Overviews and AI Mode
+    in Search, AI features in Discover), next to its overall performance for the same
+    dates and filters. Works for websites and platform properties (YouTube, Instagram,
+    TikTok, X).
+
+    Without dimensions: AI totals, overall totals, the AI share of clicks and
+    impressions, AI CTR next to overall CTR, and by_surface with the same figures for
+    web, web_multimodal and discover.
+
+    With dimensions (page, country, device, date): one row per key with AI clicks,
+    impressions and CTR, the overall figures for the same key, and the AI share.
+    Overall figures are null when the key is not in the overall rows.
+
+    Google reports AI performance without average position and without queries, and the
+    data starts on 2026-05-18.
+
+    Args:
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or "sc-creator-profile:youtube.com/channel/...")
+        start_date: Start date YYYY-MM-DD (defaults to `days` before end_date)
+        end_date: End date YYYY-MM-DD (defaults to today)
+        days: Days to look back when start_date is not given (default: 28)
+        dimensions: Optional, comma-separated: page, country, device, date (e.g. "page")
+        search_type: WEB (default), WEB_MULTIMODAL or DISCOVER
+        countries: Comma-separated 3-letter country codes matched with OR, e.g. "usa,gbr"
+        devices: Comma-separated devices matched with OR (DESKTOP, MOBILE, TABLET)
+        row_limit: Rows to return when grouping (default: 100, max: 25000)
+    """
+    try:
+        api_type = _resolve_search_type(search_type)
+        if api_type is None:
+            return _search_type_error(search_type)
+        dimension_list = [d.strip() for d in dimensions.split(",") if d.strip()]
+        error = _validate_ai_scope(api_type, dimension_list, [])
+        if error:
+            return _tool_error(error)
+        group, error = _filter_group([], countries, devices)
+        if error:
+            return _tool_error(error)
+
+        try:
+            end_day = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else datetime.now().date()
+            start_day = (
+                datetime.strptime(start_date, "%Y-%m-%d").date() if start_date
+                else end_day - timedelta(days=days)
+            )
+        except ValueError:
+            return _tool_error("Invalid date. Use YYYY-MM-DD for start_date and end_date.")
+        if start_day > end_day:
+            return _tool_error(f"start_date {start_day} is after end_date {end_day}.")
+        start, end = start_day.isoformat(), end_day.isoformat()
+
+        service = get_gsc_service()
+        base: Dict[str, Any] = {"startDate": start, "endDate": end, "dataState": DATA_STATE, "type": api_type}
+        if group:
+            base["dimensionFilterGroups"] = [group]
+
+        def run(body):
+            return _execute(service.searchanalytics().query(siteUrl=site_url, body=body))
+
+        def first_row(response):
+            rows = response.get("rows") or []
+            return rows[0] if rows else {}
+
+        notes = [AI_NO_POSITION_NOTE]
+        date_note = _ai_date_note(start)
+        if date_note:
+            notes.append(date_note)
+
+        result: Dict[str, Any] = {
+            "site_url": site_url,
+            "date_range": {"start": start, "end": end},
+            "search_type": api_type,
+            "dimensions": dimension_list,
+        }
+        if group:
+            result["filter_lists"] = group["filterLists"]
+
+        if not dimension_list:
+            surface_calls = []
+            for surface_type in _AI_SURFACES.values():
+                surface_calls.append(run({**base, "type": surface_type, "scope": "generativeAi"}))
+                surface_calls.append(run({**base, "type": surface_type}))
+            *responses, settled = await asyncio.gather(*surface_calls, _settled_through(service, site_url))
+            by_surface = {
+                name: _ai_vs_overall(first_row(responses[2 * i]), first_row(responses[2 * i + 1]))
+                for i, name in enumerate(_AI_SURFACES)
+            }
+            selected = next(name for name, t in _AI_SURFACES.items() if t == api_type)
+            result["freshness"] = _freshness(settled, DATA_STATE, end)
+            result["totals"] = by_surface[selected]
+            result["by_surface"] = by_surface
+            if not any(s["ai_impressions"] for s in by_surface.values()):
+                notes.append("No impressions in generative AI features for this property and window.")
+            result["notes"] = notes
+            return json.dumps(result)
+
+        ai_body = {
+            **base,
+            "scope": "generativeAi",
+            "dimensions": dimension_list,
+            "rowLimit": min(max(1, row_limit), 25000),
+        }
+        overall_body = {**base, "dimensions": dimension_list, "rowLimit": COMPARE_ROW_LIMIT}
+        ai_response, overall_response, ai_total, overall_total, settled = await asyncio.gather(
+            run(ai_body),
+            run(overall_body),
+            run({**base, "scope": "generativeAi"}),
+            run(base),
+            _settled_through(service, site_url),
+        )
+
+        ai_rows = ai_response.get("rows") or []
+        overall_rows = overall_response.get("rows") or []
+        overall_by_key = {tuple(r.get("keys", [])): r for r in overall_rows}
+        rows = []
+        for row in ai_rows:
+            keys = row.get("keys", [])
+            entry: Dict[str, Any] = {
+                dim: keys[i] if i < len(keys) else None for i, dim in enumerate(dimension_list)
+            }
+            entry.update(_ai_vs_overall(row, overall_by_key.get(tuple(keys))))
+            rows.append(entry)
+        if dimension_list == ["date"]:
+            rows.sort(key=lambda r: r["date"])
+
+        result["freshness"] = _freshness(settled, DATA_STATE, end)
+        result["totals"] = _ai_vs_overall(first_row(ai_total), first_row(overall_total))
+        if not all(d == "date" for d in dimension_list):
+            result["coverage"] = _coverage(ai_rows, ai_total, dimension_list)
+        if len(overall_rows) >= COMPARE_ROW_LIMIT and any(r["overall_clicks"] is None for r in rows):
+            notes.append(
+                f"The overall rows hit the {COMPARE_ROW_LIMIT:,}-row API limit, so some keys have "
+                f"no overall figures (null). Narrow the dates or add a filter to fill them in."
+            )
+        if not ai_rows:
+            notes.append("No impressions in generative AI features for this property, window and filters.")
+        result["row_count"] = len(rows)
+        result["notes"] = notes
+        result["rows"] = rows
+        return json.dumps(result)
+    except Exception as e:
+        if "404" in str(e):
+            return _tool_error(_site_not_found_error(site_url))
+        return _tool_error(f"Error retrieving AI performance: {str(e)}")
+
 @mcp.tool()
 async def get_search_by_page_query(
     site_url: str,
@@ -1791,8 +2284,9 @@ async def get_search_by_page_query(
     Get search analytics data for a specific page, broken down by query.
     
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com"). Domain properties cover all subdomains — use the
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."). Domain properties cover all subdomains — use the
                   domain property as site_url and filter by page to analyze a specific subdomain.
         page_url: The specific page URL to analyze
         days: Number of days to look back (default: 28)
@@ -1847,7 +2341,7 @@ async def get_search_by_page_query(
                 "clicks": row.get("clicks", 0),
                 "impressions": row.get("impressions", 0),
                 "ctr": round(row.get("ctr", 0), 4),
-                "position": round(row.get("position", 0), 1),
+                "position": _round_position(row),
             })
 
         result = {
@@ -1933,8 +2427,10 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
     recent days do not fake a drop.
 
     Args:
-        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/" or
-                  "sc-domain:example.com").
+        site_url: Exact GSC property URL from list_properties (e.g. "https://example.com/",
+                  "sc-domain:example.com", or a platform property such as
+                  "sc-creator-profile:youtube.com/channel/..."; URL inspection is skipped for
+                  platform properties).
         days: Length of each window in days (default: 28, min: 7, max: 90)
         inspect_top: How many of the top losing pages to run URL Inspection on (default: 3, max: 5)
     """
@@ -1982,7 +2478,7 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
                 "clicks": row.get("clicks", 0),
                 "impressions": row.get("impressions", 0),
                 "ctr": round(row.get("ctr", 0), 4),
-                "position": round(row.get("position", 0), 1),
+                "position": _round_position(row),
             }
 
         cur, prev = totals(cur_total), totals(prev_total)
@@ -1998,7 +2494,8 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
         losing_pages = _losers(cur_pages.get("rows") or [], prev_pages.get("rows") or [], 10)
         losing_queries = _losers(cur_queries.get("rows") or [], prev_queries.get("rows") or [], 10)
 
-        to_inspect = [p["key"] for p in losing_pages[:inspect_top]]
+        platform = _is_platform_property(site_url)
+        to_inspect = [] if platform else [p["key"] for p in losing_pages[:inspect_top]]
         index_check = []
         if to_inspect:
             semaphore = asyncio.Semaphore(_BATCH_INSPECTION_CONCURRENCY)
@@ -2019,7 +2516,10 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
                 "impressions": cur["impressions"] - prev["impressions"],
                 "impressions_pct": pct(cur["impressions"], prev["impressions"]),
                 "ctr": round(cur["ctr"] - prev["ctr"], 4),
-                "position": round(prev["position"] - cur["position"], 1),
+                "position": (
+                    round(prev["position"] - cur["position"], 1)
+                    if prev["position"] is not None and cur["position"] is not None else None
+                ),
             },
             "freshness": _freshness(settled, DATA_STATE, fmt(end)),
             "step_down": _step_down(daily),
@@ -2036,6 +2536,10 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
                 "limited to the top 1,000 rows per window, and query rows exclude anonymized "
                 "queries (see coverage). Search Console only: for sessions or conversions, check "
                 "analytics separately."
+                + (
+                    " URL inspection is not available for platform properties, so index_check is empty."
+                    if platform else ""
+                )
             ),
         })
     except Exception as e:
@@ -2054,6 +2558,9 @@ async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None
                   domain property as site_url and filter by page to analyze a specific subdomain.
         sitemap_index: Optional sitemap index URL to list child sitemaps
     """
+    guard = _platform_guard(site_url, "sitemaps")
+    if guard:
+        return guard
     try:
         service = get_gsc_service()
         
@@ -2122,6 +2629,9 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
                   domain property as site_url and filter by page to analyze a specific subdomain.
         sitemap_url: The full URL of the sitemap to inspect
     """
+    guard = _platform_guard(site_url, "sitemaps")
+    if guard:
+        return guard
     try:
         service = get_gsc_service()
         
@@ -2180,6 +2690,9 @@ async def submit_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False,
                  confirm with the user before sending.
         force: Resubmit even if this sitemap was submitted in the last 24 hours.
     """
+    guard = _platform_guard(site_url, "sitemaps")
+    if guard:
+        return guard
     args = {"site_url": site_url, "sitemap_url": sitemap_url, "force": force}
     if not dry_run and not force:
         last = _last_sitemap_submit(site_url, sitemap_url)
@@ -2255,6 +2768,9 @@ async def delete_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False)
         dry_run: Return the exact request without sending it. Call with dry_run=true first and
                  confirm with the user before sending.
     """
+    guard = _platform_guard(site_url, "sitemaps")
+    if guard:
+        return guard
     return await _guarded_write(
         "delete_sitemap", {"site_url": site_url, "sitemap_url": sitemap_url}, dry_run,
         "DELETE", _sitemap_path(site_url, sitemap_url),
@@ -2310,6 +2826,9 @@ async def manage_sitemaps(
         dry_run: For submit and delete, return the exact request without sending it
         force: For submit, resubmit even if the sitemap was submitted in the last 24 hours
     """
+    guard = _platform_guard(site_url, "sitemaps")
+    if guard:
+        return guard
     try:
         # Validate inputs
         action = action.lower().strip()

@@ -1916,5 +1916,359 @@ class TestCredentialFileTypes(unittest.TestCase):
             generic.assert_called_once_with(path, scopes=mod.SCOPES)
 
 
+def _bodies(service) -> list:
+    """Request bodies sent to searchanalytics.query, minus the freshness lookup."""
+    return [
+        c.kwargs["body"] for c in service.searchanalytics().query.call_args_list
+        if "body" in c.kwargs and not _is_freshness_query(c.kwargs["body"])
+    ]
+
+
+class TestAiScope(unittest.IsolatedAsyncioTestCase):
+    """scope=generative_ai: no position, request validation, date floor (#0.6.0)."""
+
+    AI_ROWS = [
+        {"keys": ["https://example.com/a"], "clicks": 4, "impressions": 200, "ctr": 0.02},
+        {"keys": ["https://example.com/b"], "clicks": 1, "impressions": 50, "ctr": 0.02},
+    ]
+
+    def _ai_service(self):
+        return _routed_service(
+            lambda body: {"rows": self.AI_ROWS} if body.get("dimensions")
+            else {"rows": [{"clicks": 9, "impressions": 400, "ctr": 0.0225}]}
+        )
+
+    async def test_advanced_ai_rows_have_null_position_and_send_scope_and_type(self):
+        mod = _load_module()
+        service = self._ai_service()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_advanced_search_analytics(
+                "sc-domain:example.com", start_date="2026-11-01", end_date="2026-11-28",
+                dimensions="page", scope="generative_ai", countries="usa,gbr",
+            )
+        data = json.loads(result)
+        self.assertEqual(data["scope"], "generative_ai")
+        self.assertEqual([r["position"] for r in data["rows"]], [None, None])
+        self.assertTrue(any("without average position" in n for n in data["notes"]))
+        bodies = _bodies(service)
+        self.assertEqual(len(bodies), 2)  # rows and the coverage total
+        for body in bodies:
+            self.assertEqual(body["scope"], "generativeAi")
+            self.assertEqual(body["type"], "web")
+            self.assertNotIn("searchType", body)
+            self.assertEqual(
+                body["dimensionFilterGroups"][0]["filterLists"],
+                [{"dimension": "country", "expressions": ["usa", "gbr"]}],
+            )
+        self.assertEqual(data["coverage"]["total_clicks"], 9)
+
+    async def test_overall_scope_sends_no_scope_field(self):
+        mod = _load_module()
+        service = self._ai_service()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            await mod.get_advanced_search_analytics("sc-domain:example.com", dimensions="page")
+        self.assertTrue(all("scope" not in b for b in _bodies(service)))
+
+    async def test_rejected_ai_requests_make_no_api_call(self):
+        mod = _load_module()
+        cases = [
+            ("query dimension", lambda m: m.get_advanced_search_analytics(
+                "sc-domain:example.com", dimensions="query", scope="generative_ai"), "grouped by query"),
+            ("searchAppearance", lambda m: m.get_advanced_search_analytics(
+                "sc-domain:example.com", dimensions="searchAppearance", scope="generative_ai"), "searchAppearance"),
+            ("query filter", lambda m: m.get_advanced_search_analytics(
+                "sc-domain:example.com", dimensions="page", scope="generative_ai",
+                filter_dimension="query", filter_expression="seo"), "filtered by query"),
+            ("image type", lambda m: m.get_advanced_search_analytics(
+                "sc-domain:example.com", dimensions="page", scope="generative_ai", search_type="IMAGE"), "image"),
+            ("compare default query", lambda m: m.compare_search_periods(
+                "sc-domain:example.com", "2026-11-01", "2026-11-28", "2026-10-01", "2026-10-28",
+                scope="generative_ai"), "dimensions='page'"),
+            ("ai tool query", lambda m: m.get_ai_performance(
+                "sc-domain:example.com", dimensions="query"), "grouped by query"),
+            ("ai tool video", lambda m: m.get_ai_performance(
+                "sc-domain:example.com", search_type="video"), "video"),
+            ("unknown scope", lambda m: m.get_advanced_search_analytics(
+                "sc-domain:example.com", scope="everything"), "Unknown scope"),
+        ]
+        for name, call, expected in cases:
+            with self.subTest(name):
+                service = _make_service()
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    result = await call(mod)
+                self.assertTrue(result.isError)
+                self.assertIn(expected, _text(result))
+                self.assertEqual(service.searchanalytics().query.call_count, 0)
+
+    async def test_window_before_ai_start_gets_a_note(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=self._ai_service()):
+            data = json.loads(await mod.get_ai_performance(
+                "sc-domain:example.com", start_date="2026-05-01", end_date="2026-05-28"))
+        self.assertTrue(any("2026-05-18" in n for n in data["notes"]))
+
+        with patch("gsc_server.get_gsc_service", return_value=self._ai_service()):
+            data = json.loads(await mod.get_ai_performance(
+                "sc-domain:example.com", start_date="2026-06-01", end_date="2026-06-28"))
+        self.assertFalse(any("2026-05-18" in n for n in data["notes"]))
+
+    async def test_compare_warns_when_a_period_starts_before_ai_data(self):
+        mod = _load_module()
+        with patch("gsc_server.get_gsc_service", return_value=self._ai_service()):
+            data = json.loads(await mod.compare_search_periods(
+                "sc-domain:example.com", "2026-11-01", "2026-11-28", "2026-05-01", "2026-05-28",
+                dimensions="page", scope="generative_ai",
+            ))
+        self.assertEqual(data["scope"], "generative_ai")
+        self.assertTrue(any("Period 2 starts before 2026-05-18" in w for w in data["warnings"]))
+        self.assertTrue(all(i["position_diff"] is None for i in data["comparison"]))
+
+    async def test_sort_by_position_puts_null_positions_last(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {"rows": [
+            {"keys": ["a"], "clicks": 3, "impressions": 30, "ctr": 0.1},
+            {"keys": ["b"], "clicks": 2, "impressions": 20, "ctr": 0.1, "position": 8.0},
+            {"keys": ["c"], "clicks": 1, "impressions": 10, "ctr": 0.1, "position": 2.0},
+        ]} if body.get("dimensions") else {"rows": [{"clicks": 6, "impressions": 60}]})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_advanced_search_analytics(
+                "sc-domain:example.com", search_type="DISCOVER", sort_by="position",
+                sort_direction="ascending",
+            ))
+        self.assertEqual([r["query"] for r in data["rows"]], ["c", "b", "a"])
+        self.assertIsNone(data["rows"][2]["position"])
+
+
+class TestAiPerformanceTool(unittest.IsolatedAsyncioTestCase):
+
+    async def test_totals_and_by_surface(self):
+        mod = _load_module()
+        totals = {
+            ("web", True): {"clicks": 25, "impressions": 2900, "ctr": 0.0086},
+            ("web", False): {"clicks": 114, "impressions": 45000, "ctr": 0.0025, "position": 10.7},
+            ("webMultimodal", True): {"clicks": 0, "impressions": 1, "ctr": 0},
+            ("webMultimodal", False): {"clicks": 1, "impressions": 5, "ctr": 0.2, "position": 4.2},
+            ("discover", True): {"clicks": 0, "impressions": 0, "ctr": 0},
+            ("discover", False): {"clicks": 0, "impressions": 0, "ctr": 0},
+        }
+        service = _routed_service(
+            lambda body: {"rows": [totals[(body["type"], body.get("scope") == "generativeAi")]]}
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_ai_performance(
+                "sc-creator-profile:youtube.com/channel/abc", start_date="2026-11-09", end_date="2026-12-06")
+        data = json.loads(result)
+        self.assertEqual(data["totals"]["ai_clicks"], 25)
+        self.assertEqual(data["totals"]["overall_clicks"], 114)
+        self.assertEqual(data["totals"]["ai_share_clicks"], round(25 / 114, 4))
+        self.assertEqual(set(data["by_surface"]), {"web", "web_multimodal", "discover"})
+        self.assertIsNone(data["by_surface"]["discover"]["ai_share_clicks"])
+        self.assertNotIn('"position"', result)
+
+    async def test_rows_join_overall_figures_and_leave_unknown_keys_null(self):
+        mod = _load_module()
+
+        def route(body):
+            ai = body.get("scope") == "generativeAi"
+            if body.get("dimensions"):
+                if ai:
+                    return {"rows": TestAiScope.AI_ROWS}
+                return {"rows": [{"keys": ["https://example.com/a"], "clicks": 40, "impressions": 4000,
+                                  "ctr": 0.01, "position": 3.0}]}
+            return {"rows": [{"clicks": 5 if ai else 80, "impressions": 250 if ai else 9000, "ctr": 0.02}]}
+
+        service = _routed_service(route)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_ai_performance(
+                "sc-domain:example.com", dimensions="page", devices="mobile,tablet"))
+        a, b = data["rows"]
+        self.assertEqual(a["page"], "https://example.com/a")
+        self.assertEqual(a["overall_clicks"], 40)
+        self.assertEqual(a["ai_share_clicks"], 0.1)
+        self.assertIsNone(b["overall_clicks"])
+        self.assertIsNone(b["ai_share_clicks"])
+        self.assertEqual(data["totals"]["overall_clicks"], 80)
+        self.assertEqual(data["coverage"]["total_clicks"], 5)
+        for body in _bodies(service):
+            self.assertEqual(body["dimensionFilterGroups"][0]["filterLists"],
+                             [{"dimension": "device", "expressions": ["MOBILE", "TABLET"]}])
+
+    async def test_bad_dates_are_errors(self):
+        mod = _load_module()
+        for kwargs in ({"start_date": "2026-13-01"}, {"start_date": "2026-12-05", "end_date": "2026-12-01"}):
+            with self.subTest(kwargs=kwargs):
+                with patch("gsc_server.get_gsc_service", return_value=_make_service()):
+                    result = await mod.get_ai_performance("sc-domain:example.com", **kwargs)
+                self.assertTrue(result.isError)
+
+
+class TestSearchTypeAndFilterLists(unittest.IsolatedAsyncioTestCase):
+
+    async def test_search_type_spellings_map_to_api_type(self):
+        mod = _load_module()
+        cases = {"WEB": "web", "WEBMULTIMODAL": "webMultimodal", "web_multimodal": "webMultimodal",
+                 "Google News": "googleNews", "GOOGLE_NEWS": "googleNews", "discover": "discover"}
+        for given, expected in cases.items():
+            with self.subTest(given=given):
+                service = _routed_service(lambda body: {"rows": []})
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    await mod.get_advanced_search_analytics("sc-domain:example.com", search_type=given)
+                body = _bodies(service)[0]
+                self.assertEqual(body["type"], expected)
+                self.assertNotIn("searchType", body)
+
+    async def test_unknown_search_type_is_an_error(self):
+        mod = _load_module()
+        service = _make_service()
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            result = await mod.get_advanced_search_analytics("sc-domain:example.com", search_type="shopping")
+        self.assertTrue(result.isError)
+        self.assertIn("WEB_MULTIMODAL", _text(result))
+        self.assertEqual(service.searchanalytics().query.call_count, 0)
+
+    async def test_filter_lists_merge_with_filters(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {"rows": []})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            await mod.get_advanced_search_analytics(
+                "sc-domain:example.com", countries="USA, gbr", devices="mobile",
+                filter_dimension="page", filter_operator="contains", filter_expression="/blog/",
+            )
+        group = _bodies(service)[0]["dimensionFilterGroups"][0]
+        self.assertEqual(group["filters"], [{"dimension": "page", "operator": "contains", "expression": "/blog/"}])
+        self.assertEqual(group["filterLists"], [
+            {"dimension": "country", "expressions": ["usa", "gbr"]},
+            {"dimension": "device", "expressions": ["MOBILE"]},
+        ])
+
+    async def test_invalid_filter_lists_are_errors_without_a_call(self):
+        mod = _load_module()
+        cases = [
+            ({"countries": "usa", "filter_dimension": "country", "filter_expression": "can",
+              "filter_operator": "equals"}, "Use one or the other"),
+            ({"countries": "us,uk"}, "alpha-3"),
+            ({"devices": "phone"}, "DESKTOP, MOBILE or TABLET"),
+        ]
+        for kwargs, expected in cases:
+            with self.subTest(kwargs=kwargs):
+                service = _make_service()
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    result = await mod.get_advanced_search_analytics("sc-domain:example.com", **kwargs)
+                self.assertTrue(result.isError)
+                self.assertIn(expected, _text(result))
+                self.assertEqual(service.searchanalytics().query.call_count, 0)
+
+    async def test_compare_sends_type_and_filter_lists(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {"rows": []})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            await mod.compare_search_periods(
+                "sc-domain:example.com", "2026-11-01", "2026-11-28", "2026-10-01", "2026-10-28",
+                search_type="web_multimodal", countries="usa",
+            )
+        for body in _bodies(service):
+            self.assertEqual(body["type"], "webMultimodal")
+            self.assertNotIn("scope", body)
+            self.assertEqual(body["dimensionFilterGroups"][0]["filterLists"][0]["expressions"], ["usa"])
+
+
+PLATFORM = "sc-creator-profile:youtube.com/channel/abc123"
+
+
+class TestPlatformProperties(unittest.IsolatedAsyncioTestCase):
+
+    async def test_list_properties_names_platform_properties(self):
+        mod = _load_module()
+        service = _make_service()
+        service.sites().list().execute.return_value = {"siteEntry": [
+            {"siteUrl": "https://example.com/", "permissionLevel": "siteOwner"},
+            {"siteUrl": "sc-domain:example.com", "permissionLevel": "siteOwner"},
+            {"siteUrl": PLATFORM, "permissionLevel": "siteOwner",
+             "platformProperty": {"platform": "youtube", "handle": "creator"}},
+            {"siteUrl": "sc-creator-profile:twitter.com/creator", "permissionLevel": "siteOwner",
+             "platformProperty": {"platform": "X"}},
+        ]}
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            props = json.loads(await mod.list_properties())["properties"]
+        self.assertEqual(props[0], {"site_url": "https://example.com/", "permission_level": "siteOwner",
+                                    "property_type": "url_prefix"})
+        self.assertEqual(props[1]["property_type"], "domain")
+        self.assertEqual(props[2]["property_type"], "platform")
+        self.assertEqual(props[2]["platform"], "YouTube")
+        self.assertEqual(props[2]["handle"], "creator")
+        self.assertEqual(props[2]["display_name"], "YouTube @creator")
+        self.assertEqual(props[3]["display_name"], "X twitter.com/creator")
+
+    async def test_get_site_details_names_platform_property(self):
+        mod = _load_module()
+        service = _make_service()
+        service.sites().get().execute.return_value = {
+            "siteUrl": PLATFORM, "permissionLevel": "siteOwner",
+            "platformProperty": {"platform": "tiktok", "handle": "creator"},
+        }
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.get_site_details(PLATFORM))
+        self.assertEqual(data["display_name"], "TikTok @creator")
+
+    async def test_unsupported_tools_refuse_platform_properties_without_a_call(self):
+        mod = _load_module({"GSC_ALLOW_DESTRUCTIVE": "true"})
+        sitemap = "https://example.com/sitemap.xml"
+        calls = {
+            "get_sitemaps": lambda: mod.get_sitemaps(PLATFORM),
+            "list_sitemaps_enhanced": lambda: mod.list_sitemaps_enhanced(PLATFORM),
+            "get_sitemap_details": lambda: mod.get_sitemap_details(PLATFORM, sitemap),
+            "submit_sitemap": lambda: mod.submit_sitemap(PLATFORM, sitemap),
+            "submit_sitemap dry run": lambda: mod.submit_sitemap(PLATFORM, sitemap, dry_run=True),
+            "delete_sitemap": lambda: mod.delete_sitemap(PLATFORM, sitemap),
+            "manage_sitemaps": lambda: mod.manage_sitemaps(PLATFORM, "list"),
+            "inspect_url_enhanced": lambda: mod.inspect_url_enhanced(PLATFORM, "https://youtube.com/watch?v=1"),
+            "batch_url_inspection": lambda: mod.batch_url_inspection(PLATFORM, "https://youtube.com/watch?v=1"),
+            "check_indexing_issues": lambda: mod.check_indexing_issues(PLATFORM, "https://youtube.com/watch?v=1"),
+            "add_site": lambda: mod.add_site(PLATFORM),
+            "delete_site": lambda: mod.delete_site(PLATFORM),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                with patch("gsc_server.get_gsc_service") as get_service:
+                    result = await call()
+                self.assertTrue(result.isError)
+                self.assertIn("Not available for platform properties", _text(result))
+                get_service.assert_not_called()
+
+    async def test_diagnose_skips_inspection_for_platform_property(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {"rows": [
+            {"keys": ["https://youtube.com/watch?v=1"], "clicks": 5, "impressions": 50, "position": 4.0}
+        ]} if body.get("dimensions") else {"rows": [{"clicks": 5, "impressions": 50, "position": 4.0}]})
+        with patch("gsc_server.get_gsc_service", return_value=service), \
+             patch("gsc_server._inspect_single_url") as inspect:
+            data = json.loads(await mod.diagnose_traffic_drop(PLATFORM))
+        inspect.assert_not_called()
+        self.assertEqual(data["index_check"], [])
+        self.assertIn("URL inspection is not available for platform properties", data["notes"])
+
+
+class TestExecuteConnections(unittest.IsolatedAsyncioTestCase):
+    """Concurrent calls must not share one httplib2 connection (SSL errors)."""
+
+    async def test_each_call_gets_its_own_authorized_connection(self):
+        mod = _load_module()
+        from google.oauth2.credentials import Credentials
+        creds = Credentials(token="t")
+        requests = []
+        for _ in range(2):
+            request = MagicMock()
+            request.http.credentials = creds
+            request.execute.return_value = {"ok": True}
+            requests.append(request)
+        results = await asyncio.gather(*[mod._execute(r) for r in requests])
+        self.assertEqual(results, [{"ok": True}, {"ok": True}])
+        connections = [r.execute.call_args.kwargs["http"] for r in requests]
+        self.assertIsNot(connections[0], connections[1])
+        for http in connections:
+            self.assertIsInstance(http, mod.google_auth_httplib2.AuthorizedHttp)
+            self.assertIs(http.credentials, creds)
+
+
 if __name__ == "__main__":
     unittest.main()

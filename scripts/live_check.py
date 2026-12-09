@@ -47,6 +47,7 @@ async def run(site: str, server_cmd: str, server_args: list[str]) -> int:
 
             res, data = await call("list_properties", {})
             check("list_properties includes the site", not res.isError and site in json.dumps(data))
+            properties = data.get("properties", []) if isinstance(data, dict) else []
 
             res, data = await call("get_search_analytics", {"site_url": site, "dimensions": "query"})
             ok = not res.isError and isinstance(data, dict)
@@ -145,6 +146,54 @@ async def run(site: str, server_cmd: str, server_args: list[str]) -> int:
                       res.isError and "GSC_ALLOW_WRITE" in str(data), str(data)[:120])
             else:
                 print("SKIP  submit_sitemap write guard (not in this version; not called)")
+
+            if "get_ai_performance" in names:
+                res, data = await call("get_ai_performance", {"site_url": site})
+                ok = not res.isError and isinstance(data, dict) and "totals" in data
+                check("get_ai_performance totals", ok, json.dumps(data.get("totals")) if ok else str(data)[:200])
+                if ok:
+                    check("  by_surface covers web, web_multimodal, discover",
+                          set(data.get("by_surface", {})) == {"web", "web_multimodal", "discover"})
+                res, data = await call("get_ai_performance", {"site_url": site, "dimensions": "page", "row_limit": 25})
+                ok = not res.isError and isinstance(data, dict)
+                check("get_ai_performance by page has no position field",
+                      ok and '"position"' not in json.dumps(data.get("rows", [])),
+                      f"rows={data.get('row_count')} coverage={data.get('coverage', {}).get('clicks_share')}"
+                      if ok else str(data)[:200])
+                res, data = await call("get_advanced_search_analytics", {
+                    "site_url": site, "dimensions": "query", "scope": "generative_ai",
+                })
+                check("AI scope grouped by query is a validation error",
+                      res.isError and "grouped by query" in str(data), str(data)[:120])
+                res, data = await call("get_advanced_search_analytics", {
+                    "site_url": site, "dimensions": "page", "scope": "generative_ai",
+                    "countries": "usa,gbr,can", "row_limit": 25,
+                })
+                check("AI scope with countries: positions are null",
+                      not res.isError and (isinstance(data, str)
+                                           or all(r["position"] is None for r in data.get("rows", []))),
+                      str(data)[:120] if isinstance(data, str) else f"rows={len(data.get('rows', []))}")
+                res, data = await call("get_advanced_search_analytics", {
+                    "site_url": site, "dimensions": "page", "search_type": "WEB_MULTIMODAL", "row_limit": 5,
+                })
+                check("WEB_MULTIMODAL search type", not res.isError
+                      and (isinstance(data, str) or data.get("search_type") == "webMultimodal"), str(data)[:120])
+
+                platforms = [p for p in properties if p.get("property_type") == "platform"]
+                if platforms:
+                    check("platform properties have a display_name",
+                          all(p.get("display_name") for p in platforms),
+                          ", ".join(p.get("display_name") or "?" for p in platforms))
+                    platform_url = platforms[0]["site_url"]
+                    res, data = await call("get_sitemaps", {"site_url": platform_url})
+                    check("get_sitemaps on a platform property gives the platform message",
+                          res.isError and "Not available for platform properties" in str(data), str(data)[:120])
+                    res, data = await call("get_search_analytics", {"site_url": platform_url, "dimensions": "page"})
+                    check("get_search_analytics on a platform property", not res.isError, str(data)[:120])
+                else:
+                    print("SKIP  platform property checks (none on this account)")
+            else:
+                print("SKIP  AI performance and platform property checks (not in this version)")
 
             res, data = await call("get_search_analytics", {"site_url": "sc-domain:not-a-real-site-xyz.com"})
             check("unknown property is an isError result", res.isError, str(data)[:120])

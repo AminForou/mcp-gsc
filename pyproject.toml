@@ -1,6 +1,6 @@
 [project]
 name = "mcp-search-console"
-version = "0.5.0"
+version = "0.6.0"
 description = "Google Search Console integration for Model Context Protocol (MCP)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -9,7 +9,7 @@ license-files = ["LICENSE"]
 authors = [
     {name = "Amin Foroutan", email = "aio@aminforoutan.com"}
 ]
-keywords = ["mcp", "google search console", "seo", "claude", "search analytics"]
+keywords = ["mcp", "google search console", "seo", "claude", "search analytics", "ai overviews", "ai mode"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

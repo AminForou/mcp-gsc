@@ -9,15 +9,13 @@ A Model Context Protocol (MCP) server that connects [Google Search Console](http
 
 ## What's New
 
-### [0.5.0] — December 2026
-- **Totals and data freshness in analytics results.** Results now include `coverage`, the property total for the same dates and filters next to what the returned rows add up to, and `freshness`, the last day Google has finished processing. See [Available Tools](#available-tools).
-- **New `diagnose_traffic_drop` tool:** one call returns the change in totals, the day clicks stepped down, the top losing pages and queries, and an index check on the biggest losers.
-- **Claude Desktop one-click install:** download the `.mcpb` file from the [latest release](https://github.com/AminForou/mcp-gsc/releases/latest) and double-click it. See [Step 2](#claude-desktop-one-click-install).
-- **Write tool options:** `dry_run` previews any write without sending it, each attempt is logged to `writes.log`, a sitemap submitted in the last 24 hours is not resubmitted unless you pass `force`, and the new `GSC_ALLOW_WRITE=true` enables sitemap submits without the delete tools. Thanks [@erickOz](https://github.com/erickOz). (#71)
-- **More ways to pass credentials:** `GSC_CREDENTIALS` and `GSC_OAUTH_CLIENT_SECRETS` accept the JSON itself instead of a path, and `GSC_CREDENTIALS_PATH` accepts keyless impersonation files. Thanks [@rozsazoltan](https://github.com/rozsazoltan) and [@erickOz](https://github.com/erickOz). (#63, #65, #66, #67, #72)
-- **Security fixes:** the OAuth token is now readable by your user only, and the HTTP transport keeps DNS-rebinding protection on when bound to localhost. Thanks [@pzr21](https://github.com/pzr21). (#68, #70)
-- **Bug fixes** in `compare_search_periods`, `check_indexing_issues`, `get_performance_overview`, `get_sitemaps`, and `get_search_by_page_query`. Thanks [@michsko544](https://github.com/michsko544). (#74 to #79)
-- **Behavior changes:** `submit_sitemap` now needs `GSC_ALLOW_WRITE=true` (or `GSC_ALLOW_DESTRUCTIVE=true`). `get_sitemaps` renames `indexed_urls` to `submitted_urls`. See the [Changelog](#changelog) for details.
+### [0.6.0] - December 2026
+- **AI Overviews and AI Mode performance.** The new `get_ai_performance` tool shows the clicks and impressions your site gets from Google's AI features next to your overall search totals, with the AI share of each. It covers Web, Web multimodal and Discover, and can break the numbers down by page, country, device or date. Google's AI data starts on May 18, 2026.
+- **AI scope on existing reports.** `get_advanced_search_analytics` and `compare_search_periods` take `scope="generative_ai"` to limit any report to AI features, for example to compare AI traffic month over month.
+- **Creator profiles.** YouTube, Instagram, TikTok and X profiles added to Search Console (`sc-creator-profile:` properties) now show the platform and handle in `list_properties`, and the search analytics tools work on them. Sitemap, URL inspection and add/delete tools explain that they don't apply to these properties instead of returning a Google API error.
+- **New search types and list filters.** `search_type` accepts `WEB_MULTIMODAL` and `GOOGLE_NEWS`. The new `countries` and `devices` parameters take a comma-separated list, such as `countries="usa,can,gbr"`.
+- **Fix for tools that make several API calls at once.** `diagnose_traffic_drop` could stall and fail with an SSL error because parallel calls shared one connection. Each call now gets its own.
+- **Behavior change:** rows that Google reports without a position (AI features, Discover, Google News) return `position: null` instead of `0`. See the [Changelog](#changelog) for details.
 
 See the full version history in the [Changelog](#changelog) below.
 
@@ -34,6 +32,8 @@ See the full version history in the [Changelog](#changelog) below.
 - Discover which queries bring visitors to your site
 - Track impressions, clicks, and click-through rates
 - Analyze performance trends and compare time periods
+- See how much traffic comes from AI Overviews and AI Mode
+- Report on YouTube, Instagram, TikTok and X creator profiles added to Search Console
 - Visualize data with charts created by your AI assistant
 
 **URL Inspection & Indexing**
@@ -59,7 +59,8 @@ See the full version history in the [Changelog](#changelog) below.
 | `get_performance_overview` | Summary of site performance | Site URL, time period |
 | `compare_search_periods` | Compare performance between two time periods | Site URL, two date ranges |
 | `get_search_by_page_query` | Search terms driving traffic to a specific page | Site URL, page URL |
-| `get_advanced_search_analytics` | Analytics with filters by country, device, query, page | Site URL |
+| `get_advanced_search_analytics` | Analytics with filters by country, device, query, page; `scope="generative_ai"` for AI features only | Site URL |
+| `get_ai_performance` | Clicks and impressions from AI Overviews and AI Mode next to overall search, with the AI share, by page, country, device or date | Site URL |
 | `diagnose_traffic_drop` | One-call drop diagnosis: totals change, the day clicks stepped down, top losing pages and queries, index check on the biggest losers | Site URL |
 | `inspect_url_enhanced` | Detailed crawl/index status for a URL | Site URL, page URL |
 | `batch_url_inspection` | Inspect up to 10 URLs at once | Site URL, list of URLs |
@@ -69,7 +70,7 @@ See the full version history in the [Changelog](#changelog) below.
 | `manage_sitemaps` | Submit or delete sitemaps | Site URL, action |
 | `reauthenticate` | Re-run the OAuth browser login (switch accounts) | Nothing |
 
-*Ask your AI assistant to "call get_capabilities" for the full list of all 22 tools.*
+*Ask your AI assistant to "call get_capabilities" for the full list of all 23 tools.*
 
 Analytics results also include two context fields:
 
@@ -372,6 +373,7 @@ After installing, configure your credentials (see Step 1 above) then use the bun
 | `inspect_url_enhanced` | "Do a comprehensive inspection of mywebsite.com/landing-page and give me actionable recommendations." |
 | `compare_search_periods` | "Compare my site's performance between January and February. What queries improved the most?" |
 | `get_advanced_search_analytics` | "Analyze queries with high impressions but positions below 10, filtered to mobile traffic in the US only." |
+| `get_ai_performance` | "How much of my traffic comes from AI Overviews and AI Mode? Which pages get the most AI impressions?" |
 
 ---
 
@@ -515,6 +517,23 @@ MIT License. See the [LICENSE](LICENSE) file for details.
 ---
 
 ## Changelog
+
+### [0.6.0] - December 2026
+
+New:
+- New `get_ai_performance` tool: clicks, impressions and CTR from Google's AI features (AI Overviews and AI Mode) next to the overall totals for the same dates, with `ai_share_clicks` and `ai_share_impressions`. Without `dimensions` it returns totals plus a `by_surface` breakdown for Web, Web multimodal and Discover. With `dimensions` (page, country, device, date) it returns joined rows and `coverage`. Takes `search_type`, `countries` and `devices`.
+- `get_advanced_search_analytics` and `compare_search_periods` take `scope` (`overall` or `generative_ai`). Google reports AI data by page, country, device and date only, without queries or positions, so grouping or filtering by query or search appearance with the AI scope returns an error that says so. A date range before 2026-05-18, when Google's AI data starts, gets a note or warning.
+- `compare_search_periods` takes `search_type`.
+- `search_type` accepts `WEB_MULTIMODAL` and `GOOGLE_NEWS` (case-insensitive; `WEBMULTIMODAL` and `web multimodal` also work). Requests now send Google's `type` field instead of the deprecated `searchType`.
+- `get_advanced_search_analytics`, `compare_search_periods` and `get_ai_performance` take `countries` (3-letter codes, such as `usa,can`) and `devices` (`DESKTOP`, `MOBILE`, `TABLET`), sent as Google's filter lists. Setting the same dimension in a filter and a list returns an error.
+- Creator profiles (`sc-creator-profile:` properties for YouTube, Instagram, TikTok and X): `list_properties` and `get_site_details` return `property_type` (`domain`, `url_prefix` or `platform`), and for platforms `platform`, `handle` and `display_name` (such as "YouTube @handle"). Search analytics tools work on them. Sitemap, URL inspection, `add_site` and `delete_site` return a clear error for these properties, and `diagnose_traffic_drop` skips its index check with a note.
+
+Fixes:
+- API calls that run in parallel (`diagnose_traffic_drop`, `get_ai_performance`) each use their own HTTP connection. They shared one before, which is not thread-safe and could stall and fail with an SSL "record layer failure".
+
+Behavior changes:
+- Rows without a position (the AI scope, Discover, Google News) return `position: null` instead of `0`, and sorting by position puts them last.
+- `get_advanced_search_analytics` returns `search_type` as the value sent to Google (such as `web` or `webMultimodal`) instead of echoing the input.
 
 ### [0.5.0] — December 2026
 

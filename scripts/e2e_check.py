@@ -97,6 +97,35 @@ async def run(server_cmd: str, server_args: list[str]) -> int:
                 caps = await session.call_tool("get_capabilities", {})
                 check("get_capabilities succeeds without auth", not caps.isError)
 
+                if "get_ai_performance" in names:
+                    schemas = {t.name: set(t.inputSchema.get("properties", {})) for t in tools}
+                    expected_params = {
+                        "get_ai_performance": {"site_url", "dimensions", "search_type", "countries", "devices"},
+                        "get_advanced_search_analytics": {"scope", "countries", "devices", "search_type"},
+                        "compare_search_periods": {"scope", "countries", "devices", "search_type"},
+                    }
+                    for tool, params in expected_params.items():
+                        check(f"{tool} schema has {', '.join(sorted(params))}",
+                              params <= schemas.get(tool, set()),
+                              f"missing {sorted(params - schemas.get(tool, set()))}")
+                    platform = "sc-creator-profile:youtube.com/channel/abc"
+                    for tool, args in (
+                        ("get_sitemaps", {"site_url": platform}),
+                        ("inspect_url_enhanced", {"site_url": platform, "page_url": "https://youtube.com/watch?v=1"}),
+                        ("submit_sitemap", {"site_url": platform, "sitemap_url": "https://x/s.xml", "dry_run": True}),
+                    ):
+                        await expect_error(f"{tool} refuses a platform property",
+                                           tool, args, "Not available for platform properties")
+                    await expect_error("AI performance by query is a validation error",
+                                       "get_ai_performance", {"site_url": "sc-domain:example.com", "dimensions": "query"},
+                                       "grouped by query")
+                    await expect_error("unknown search type is an error",
+                                       "get_advanced_search_analytics",
+                                       {"site_url": "sc-domain:example.com", "search_type": "shopping"},
+                                       "WEB_MULTIMODAL")
+                else:
+                    print("SKIP  AI performance and platform property checks (not in this version)")
+
                 delete_sitemap_tool = next((t for t in tools if t.name == "delete_sitemap"), None)
                 if delete_sitemap_tool and "dry_run" in delete_sitemap_tool.inputSchema.get("properties", {}):
                     preview = await session.call_tool("delete_sitemap", {
