@@ -43,9 +43,15 @@ logging.getLogger("googleapiclient.discovery_cache").setLevel(logging.ERROR)
 
 # MCP
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 mcp = FastMCP("gsc-server")
+
+# MCP tool annotations: clients use them to tell reads from writes. Reads change nothing in
+# Search Console; the write tools are still gated by GSC_ALLOW_WRITE / GSC_ALLOW_DESTRUCTIVE.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+WRITE_ADDS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+WRITE_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
 
 def _expand_path(path: Optional[str]) -> Optional[str]:
     """Expand ``~`` and environment variables in a path, returning None for empty input.
@@ -790,7 +796,7 @@ def _platform_guard(site_url: str, feature: str) -> Optional[CallToolResult]:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_capabilities() -> str:
     """
     Get a full list of all available tools, current auth status, and how to get started.
@@ -851,7 +857,7 @@ Destructive (disabled by default, set GSC_ALLOW_DESTRUCTIVE=true to enable):
 """
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def list_properties() -> str:
     """
     List all Google Search Console (GSC) properties and sites the user has access to.
@@ -889,7 +895,7 @@ async def list_properties() -> str:
     except Exception as e:
         return _tool_error(f"Error retrieving properties: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ADDS)
 async def add_site(site_url: str, dry_run: bool = False) -> str:
     """
     Add a site to your Search Console properties.
@@ -962,7 +968,7 @@ async def _add_site(site_url: str):
     except Exception as e:
         return _tool_error(f"Error adding site: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_DESTRUCTIVE)
 async def delete_site(site_url: str, dry_run: bool = False) -> str:
     """
     Remove a site from your Search Console properties.
@@ -1028,7 +1034,7 @@ async def _delete_site(site_url: str):
     except Exception as e:
         return _tool_error(f"Error removing site: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = "query", row_limit: int = 20) -> str:
     """
     Get search analytics data for a specific property.
@@ -1104,7 +1110,7 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error retrieving search analytics: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_site_details(site_url: str) -> str:
     """
     Get detailed information about a specific Search Console property.
@@ -1147,7 +1153,7 @@ async def get_site_details(site_url: str) -> str:
     except Exception as e:
         return _tool_error(f"Error retrieving site details: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_sitemaps(site_url: str) -> str:
     """
     List all sitemaps for a specific Search Console property.
@@ -1249,7 +1255,7 @@ def _rich_results_summary(inspection: Dict[str, Any]) -> Optional[Dict[str, Any]
         ],
     }
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
     """
     Enhanced URL inspection to check indexing status and rich results in Google.
@@ -1359,7 +1365,7 @@ def _inspect_single_url(site_url: str, page_url: str) -> Dict[str, Any]:
         return {"url": page_url, "error": str(e)}
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def batch_url_inspection(site_url: str, urls: str) -> str:
     """
     Inspect multiple URLs in batch (within API limits).
@@ -1467,7 +1473,7 @@ def _check_indexing_single_url(site_url: str, page_url: str) -> Dict[str, Option
     return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def check_indexing_issues(site_url: str, urls: str) -> str:
     """
     Check for specific indexing issues across multiple URLs.
@@ -1544,7 +1550,7 @@ async def check_indexing_issues(site_url: str, urls: str) -> str:
     except Exception as e:
         return _tool_error(f"Error checking indexing issues: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_performance_overview(site_url: str, days: int = 28) -> str:
     """
     Get a performance overview for a specific property.
@@ -1626,7 +1632,7 @@ async def get_performance_overview(site_url: str, days: int = 28) -> str:
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error retrieving performance overview: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_advanced_search_analytics(
     site_url: str, 
     start_date: str | None = None, 
@@ -1856,7 +1862,7 @@ def _round_or_none(value, digits):
     return round(value, digits) if value is not None else None
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def compare_search_periods(
     site_url: str,
     period1_start: str,
@@ -2114,7 +2120,7 @@ def _ai_vs_overall(ai_row: Optional[Dict[str, Any]], overall_row: Optional[Dict[
 _AI_SURFACES = {"web": "web", "web_multimodal": "webMultimodal", "discover": "discover"}
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_ai_performance(
     site_url: str,
     start_date: str | None = None,
@@ -2273,7 +2279,7 @@ async def get_ai_performance(
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error retrieving AI performance: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_search_by_page_query(
     site_url: str,
     page_url: str,
@@ -2417,7 +2423,7 @@ def _losers(current_rows, previous_rows, limit: int) -> List[Dict[str, Any]]:
     return losses[:limit]
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int = 3) -> str:
     """
     Diagnose a Search Console traffic drop in one call: compares the last `days` settled
@@ -2547,7 +2553,7 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error diagnosing traffic drop: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None) -> str:
     """
     List all sitemaps for a specific Search Console property with detailed information.
@@ -2618,7 +2624,7 @@ async def list_sitemaps_enhanced(site_url: str, sitemap_index: str | None = None
             return _tool_error(_site_not_found_error(site_url))
         return _tool_error(f"Error retrieving sitemaps: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
     """
     Get detailed information about a specific sitemap.
@@ -2674,7 +2680,7 @@ async def get_sitemap_details(site_url: str, sitemap_url: str) -> str:
     except Exception as e:
         return _tool_error(f"Error retrieving sitemap details: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_ADDS)
 async def submit_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False, force: bool = False) -> str:
     """
     Submit a new sitemap or resubmit an existing one to Google.
@@ -2755,7 +2761,7 @@ async def _submit_sitemap(site_url: str, sitemap_url: str):
     except Exception as e:
         return _tool_error(f"Error submitting sitemap: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_DESTRUCTIVE)
 async def delete_sitemap(site_url: str, sitemap_url: str, dry_run: bool = False) -> str:
     """
     Delete (unsubmit) a sitemap from Google Search Console.
@@ -2804,7 +2810,7 @@ async def _delete_sitemap(site_url: str, sitemap_url: str):
     except Exception as e:
         return _tool_error(f"Error deleting sitemap: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_DESTRUCTIVE)
 async def manage_sitemaps(
     site_url: str,
     action: str,
@@ -2853,7 +2859,7 @@ async def manage_sitemaps(
     except Exception as e:
         return _tool_error(f"Error managing sitemaps: {str(e)}")
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_creator_info() -> str:
     """
     Provides information about Amin Foroutan, the creator of the MCP-GSC tool.
@@ -2886,7 +2892,7 @@ Amin combines technical SEO knowledge with programming skills to create innovati
 """
     return creator_info
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_DESTRUCTIVE)
 async def reauthenticate() -> str:
     """
     Perform a logout and new login sequence.

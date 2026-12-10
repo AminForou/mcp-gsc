@@ -2270,5 +2270,37 @@ class TestExecuteConnections(unittest.IsolatedAsyncioTestCase):
             self.assertIs(http.credentials, creds)
 
 
+# ---------------------------------------------------------------------------
+# TestToolAnnotations
+# ---------------------------------------------------------------------------
+
+class TestToolAnnotations(unittest.IsolatedAsyncioTestCase):
+    """Every tool carries MCP annotations that say whether it can change anything."""
+
+    # Written by hand, not derived from the module: a tool added without a decision here fails.
+    READS = {
+        "get_capabilities", "list_properties", "get_search_analytics", "get_site_details",
+        "get_sitemaps", "inspect_url_enhanced", "batch_url_inspection", "check_indexing_issues",
+        "get_performance_overview", "get_advanced_search_analytics", "compare_search_periods",
+        "get_ai_performance", "get_search_by_page_query", "diagnose_traffic_drop",
+        "list_sitemaps_enhanced", "get_sitemap_details", "get_creator_info",
+    }
+    ADDS = {"add_site", "submit_sitemap"}
+    DESTRUCTIVE = {"delete_site", "delete_sitemap", "manage_sitemaps", "reauthenticate"}
+
+    async def test_annotations_match_the_tool_sets(self):
+        mod = _load_module()
+        tools = {t.name: t for t in await mod.mcp.list_tools()}
+        self.assertEqual(set(tools), self.READS | self.ADDS | self.DESTRUCTIVE)
+        for name, tool in tools.items():
+            a = tool.annotations
+            self.assertIsNotNone(a, f"{name} has no annotations")
+            self.assertEqual(a.readOnlyHint, name in self.READS, name)
+            if name in self.READS:
+                self.assertFalse(a.destructiveHint, name)
+            else:
+                self.assertEqual(a.destructiveHint, name in self.DESTRUCTIVE, name)
+
+
 if __name__ == "__main__":
     unittest.main()
