@@ -2486,10 +2486,14 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
         def pct(a, b):
             return round((a - b) / b * 100, 1) if b else None
 
-        daily = [
-            {"date": r["keys"][0], "clicks": r.get("clicks", 0), "impressions": r.get("impressions", 0)}
-            for r in sorted(series.get("rows") or [], key=lambda r: r["keys"][0])
-        ]
+        # Google leaves out days without data, so a site that lost all its traffic has no
+        # rows after the drop. _step_down needs an entry for every day.
+        rows_by_date = {r["keys"][0]: r for r in series.get("rows") or []}
+        daily = []
+        for i in range(2 * days):
+            date = fmt(prev_start + timedelta(days=i))
+            row = rows_by_date.get(date, {})
+            daily.append({"date": date, "clicks": row.get("clicks", 0), "impressions": row.get("impressions", 0)})
 
         losing_pages = _losers(cur_pages.get("rows") or [], prev_pages.get("rows") or [], 10)
         losing_queries = _losers(cur_queries.get("rows") or [], prev_queries.get("rows") or [], 10)

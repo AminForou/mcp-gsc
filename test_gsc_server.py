@@ -1856,6 +1856,38 @@ class TestDiagnoseTrafficDrop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(data["index_check"]), 2)
         self.assertEqual(data["coverage"]["pages"]["total_clicks"], 100)
 
+    async def test_finds_the_drop_when_google_omits_the_days_without_data(self):
+        mod = _load_module()
+        today = datetime.now().date()
+        prev_start = today - timedelta(days=3 + 27)
+        fmt = lambda d: d.strftime("%Y-%m-%d")
+        # 18 days of traffic, one of them missing, then nothing at all.
+        series = [
+            {"keys": [fmt(prev_start + timedelta(days=i))], "clicks": 100, "impressions": 1000}
+            for i in range(18) if i != 5
+        ]
+
+        def route(body):
+            if body.get("dimensions") == ["date"]:
+                return {"rows": series}
+            if body.get("dimensions"):
+                return {"rows": []}
+            return {"rows": [{"clicks": 400, "impressions": 4000, "ctr": 0.1, "position": 7.0}]}
+
+        service = _routed_service(route, freshness={"metadata": {"firstIncompleteDate": fmt(today - timedelta(days=2))}})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            data = json.loads(await mod.diagnose_traffic_drop("sc-domain:example.com", days=14))
+
+        self.assertEqual(data["step_down"], {
+            "date": fmt(prev_start + timedelta(days=18)),
+            "avg_daily_clicks_before": 100.0,
+            "avg_daily_clicks_after": 0.0,
+            "change_pct": -100.0,
+        })
+        self.assertEqual([d["date"] for d in data["daily"]], [fmt(prev_start + timedelta(days=i)) for i in range(28)])
+        self.assertEqual(sum(d["clicks"] for d in data["daily"]), 1700)
+        self.assertEqual(data["daily"][5]["clicks"], 0)
+
     async def test_failure_is_an_error(self):
         mod = _load_module()
         with patch("gsc_server.get_gsc_service", side_effect=Exception("boom")):
