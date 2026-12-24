@@ -2141,6 +2141,45 @@ class TestSearchTypeAndFilterLists(unittest.IsolatedAsyncioTestCase):
             {"dimension": "device", "expressions": ["MOBILE"]},
         ])
 
+    async def test_filters_reach_the_api_through_mcp(self):
+        """FastMCP parses a JSON array string into a list before the tool sees it (#86)."""
+        mod = _load_module()
+        filters = [
+            {"dimension": "country", "operator": "equals", "expression": "usa"},
+            {"dimension": "device", "operator": "equals", "expression": "MOBILE"},
+        ]
+        for given in (json.dumps(filters), filters):
+            with self.subTest(given=type(given).__name__):
+                service = _routed_service(lambda body: {"rows": []})
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    await mod.mcp.call_tool("get_advanced_search_analytics", {
+                        "site_url": "sc-domain:example.com", "filters": given,
+                    })
+                group = _bodies(service)[0]["dimensionFilterGroups"][0]
+                self.assertEqual(group["filters"], filters)
+
+    async def test_empty_filters_through_mcp(self):
+        """An empty array is an error, not an unfiltered query; null and "" mean no filter."""
+        mod = _load_module()
+        for given in ("[]", []):
+            with self.subTest(given=given):
+                service = _make_service()
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    result = await mod.mcp.call_tool("get_advanced_search_analytics", {
+                        "site_url": "sc-domain:example.com", "filters": given,
+                    })
+                self.assertTrue(result.isError)
+                self.assertIn("non-empty JSON array", _text(result))
+                self.assertEqual(service.searchanalytics().query.call_count, 0)
+        for given in (None, ""):
+            with self.subTest(given=given):
+                service = _routed_service(lambda body: {"rows": []})
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    await mod.mcp.call_tool("get_advanced_search_analytics", {
+                        "site_url": "sc-domain:example.com", "filters": given,
+                    })
+                self.assertNotIn("dimensionFilterGroups", _bodies(service)[0])
+
     async def test_invalid_filter_lists_are_errors_without_a_call(self):
         mod = _load_module()
         cases = [

@@ -1640,7 +1640,9 @@ async def get_advanced_search_analytics(
     filter_dimension: str | None = None,
     filter_operator: str = "contains", 
     filter_expression: str | None = None,
-    filters: str | None = None,
+    # FastMCP (mcp 1.x) runs json.loads on string arguments not annotated as plain str,
+    # so a JSON array string arrives here as a list.
+    filters: str | List[Dict[str, Any]] | None = None,
     data_state: str | None = None,
     scope: str = "overall",
     countries: str | None = None,
@@ -1734,9 +1736,9 @@ async def get_advanced_search_analytics(
         
         # Build filter groups — multi-filter JSON takes priority over single-filter params
         active_filters = []
-        if filters:
+        if filters is not None and filters != "":
             try:
-                filter_list = json.loads(filters)
+                filter_list = json.loads(filters) if isinstance(filters, str) else filters
             except json.JSONDecodeError:
                 return _tool_error("Invalid filters JSON. Please provide a valid JSON array of filter objects.")
             if not isinstance(filter_list, list) or len(filter_list) == 0:
