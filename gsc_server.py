@@ -2393,12 +2393,19 @@ def _step_down(daily: List[Dict[str, Any]], window: int = 7) -> Optional[Dict[st
     }
 
 
+DIAGNOSE_ROW_LIMIT = 1000
+
+
 def _losers(current_rows, previous_rows, limit: int) -> List[Dict[str, Any]]:
     """Keys that lost the most clicks from the previous window to the current one."""
     current = {r["keys"][0]: r for r in current_rows}
     previous = {r["keys"][0]: r for r in previous_rows}
     losses = []
+    current_capped = len(current_rows) >= DIAGNOSE_ROW_LIMIT
     for key in set(current) | set(previous):
+        # A missing key may simply fall below the current window's row limit.
+        if current_capped and key not in current:
+            continue
         cur = current.get(key, {})
         prev = previous.get(key, {})
         diff = cur.get("clicks", 0) - prev.get("clicks", 0)
@@ -2453,7 +2460,7 @@ async def diagnose_traffic_drop(site_url: str, days: int = 28, inspect_top: int 
             b = {"startDate": fmt(start), "endDate": fmt(stop), "dataState": DATA_STATE}
             if dimensions:
                 b["dimensions"] = dimensions
-                b["rowLimit"] = row_limit or 1000
+                b["rowLimit"] = row_limit or DIAGNOSE_ROW_LIMIT
             return b
 
         def run(b):
