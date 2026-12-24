@@ -1794,6 +1794,17 @@ class TestFreshness(unittest.IsolatedAsyncioTestCase):
 
 class TestDiagnoseTrafficDrop(unittest.IsolatedAsyncioTestCase):
 
+    def test_missing_row_is_not_a_zero_when_current_results_are_capped(self):
+        mod = _load_module()
+        current = [{"keys": [str(i)], "clicks": 20} for i in range(1000)]
+        previous = [{"keys": ["tail"], "clicks": 19}, {"keys": ["0"], "clicks": 22}]
+
+        losses = mod._losers(current, previous, 10)
+        self.assertEqual([r["key"] for r in losses], ["0"])
+        self.assertEqual(losses[0]["click_diff"], -2)
+        uncapped = mod._losers(current[:-1], previous, 10)
+        self.assertEqual([r["key"] for r in uncapped], ["tail", "0"])
+
     async def test_windows_end_on_settled_data_and_find_the_drop(self):
         mod = _load_module()
         today = datetime.now().date()
