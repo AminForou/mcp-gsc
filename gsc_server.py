@@ -1298,6 +1298,7 @@ async def inspect_url_enhanced(site_url: str, page_url: str) -> str:
             "verdict": index_status.get("verdict", "UNKNOWN"),
             "coverage_state": index_status.get("coverageState"),
             "last_crawled": last_crawled,
+            "last_crawl_time": index_status.get("lastCrawlTime"),
             "page_fetch_state": index_status.get("pageFetchState"),
             "robots_txt_state": index_status.get("robotsTxtState"),
             "indexing_state": index_status.get("indexingState"),
@@ -1353,6 +1354,7 @@ def _inspect_single_url(site_url: str, page_url: str) -> Dict[str, Any]:
             "index_verdict": verdict,
             "coverage_state": coverage,
             "last_crawled": last_crawl,
+            "last_crawl_time": index_status.get("lastCrawlTime"),
             "rich_results": _rich_results_summary(inspection),
         }
     except Exception as e:
