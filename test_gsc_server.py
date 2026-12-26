@@ -559,6 +559,26 @@ class TestInspectUrl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["page_url"], "https://example.com/page/")
         self.assertIn("last_crawled", data)
 
+    async def test_keeps_the_full_crawl_time(self):
+        for crawl_time, last_crawled in (
+            ("2026-10-06T12:04:29.123Z", "2026-10-06 12:04"),
+            (None, None),
+        ):
+            with self.subTest(crawl_time=crawl_time):
+                mod = _load_module()
+                service = _make_service()
+                index_status = {"verdict": "PASS"}
+                if crawl_time:
+                    index_status["lastCrawlTime"] = crawl_time
+                service.urlInspection().index().inspect().execute.return_value = {
+                    "inspectionResult": {"indexStatusResult": index_status}
+                }
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    result = await mod.inspect_url_enhanced("https://example.com/", "https://example.com/page/")
+                data = json.loads(result)
+                self.assertEqual(data["last_crawl_time"], crawl_time)
+                self.assertEqual(data["last_crawled"], last_crawled)
+
     async def test_reports_rich_result_issues(self):
         mod = _load_module()
         service = _make_service()
@@ -622,6 +642,26 @@ class TestBatchUrlInspection(unittest.IsolatedAsyncioTestCase):
         data = json.loads(result)
         self.assertEqual(data["count"], 2)
         self.assertEqual(data["results"][0]["index_verdict"], "PASS")
+
+    async def test_keeps_the_full_crawl_time(self):
+        for crawl_time, last_crawled in (
+            ("2026-10-06T12:04:29.123Z", "2026-10-06"),
+            (None, "Never"),
+        ):
+            with self.subTest(crawl_time=crawl_time):
+                mod = _load_module()
+                service = _make_service()
+                index_status = {"verdict": "PASS"}
+                if crawl_time:
+                    index_status["lastCrawlTime"] = crawl_time
+                service.urlInspection().index().inspect().execute.return_value = {
+                    "inspectionResult": {"indexStatusResult": index_status}
+                }
+                with patch("gsc_server.get_gsc_service", return_value=service):
+                    result = await mod.batch_url_inspection("https://example.com/", "https://example.com/a/")
+                row = json.loads(result)["results"][0]
+                self.assertEqual(row["last_crawl_time"], crawl_time)
+                self.assertEqual(row["last_crawled"], last_crawled)
 
     async def test_reports_failing_rich_results(self):
         mod = _load_module()
