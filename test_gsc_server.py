@@ -1653,6 +1653,49 @@ class TestCoverage(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("rowLimit", total_body)
 
+    async def test_empty_query_breakdown_preserves_property_totals_via_mcp(self):
+        mod = _load_module()
+        service = _routed_service(
+            lambda body: {} if body.get("dimensions") else {"rows": [self.TOTAL]}
+        )
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            _, structured = await mod.mcp.call_tool(
+                "get_search_analytics", {"site_url": "sc-domain:example.com"}
+            )
+        data = json.loads(structured["result"])
+        self.assertEqual(data["rows"], [])
+        self.assertEqual(data["row_count"], 0)
+        self.assertEqual(data["coverage"]["total_clicks"], 100)
+        self.assertEqual(data["coverage"]["total_impressions"], 1000)
+        self.assertEqual(data["coverage"]["clicks_share"], 0.0)
+
+    async def test_empty_advanced_page_preserves_totals_via_mcp(self):
+        mod = _load_module()
+        service = _analytics_service([], self.TOTAL)
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            _, structured = await mod.mcp.call_tool(
+                "get_advanced_search_analytics",
+                {"site_url": "sc-domain:example.com", "start_row": 25000},
+            )
+        data = json.loads(structured["result"])
+        self.assertEqual(data["rows"], [])
+        self.assertEqual(data["coverage"]["total_clicks"], 100)
+        self.assertEqual(data["coverage"]["impressions_share"], 0.0)
+        self.assertEqual(data["pagination"], {
+            "start_row": 25000, "row_count": 0, "has_more": False, "next_start_row": None,
+        })
+
+    async def test_empty_breakdowns_without_traffic_keep_no_data_message(self):
+        mod = _load_module()
+        service = _routed_service(lambda body: {})
+        with patch("gsc_server.get_gsc_service", return_value=service):
+            for name in ("get_search_analytics", "get_advanced_search_analytics"):
+                with self.subTest(tool=name):
+                    _, structured = await mod.mcp.call_tool(
+                        name, {"site_url": "sc-domain:example.com"}
+                    )
+                    self.assertIn("No search analytics data found", structured["result"])
+
     async def test_date_only_query_has_no_coverage(self):
         mod = _load_module()
         service = _analytics_service(self.ROWS, self.TOTAL)

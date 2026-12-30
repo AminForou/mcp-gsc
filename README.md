@@ -74,7 +74,7 @@ See the full version history in the [Changelog](#changelog) below.
 
 Analytics results also include two context fields:
 
-- **`coverage`:** the total for the same dates and filters, and the share of it the returned rows carry. Google leaves anonymized queries out of the rows and limits how many rows a query returns, so the rows can add up to less than the total.
+- **`coverage`:** the total for the same dates and filters, and the share of it the returned rows carry. Google leaves anonymized queries out of the rows and limits how many rows a query returns, so the rows can add up to less than the total. If no grouped rows are returned but the total contains traffic, the analytics tools still return the coverage and an empty rows list.
 - **`freshness`:** `settled_through` (the last day Google has finished processing) and whether the window includes partial days. `compare_search_periods` adds a warning when only one period includes partial days.
 
 ---
