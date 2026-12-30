@@ -1069,11 +1069,14 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             _settled_through(service, site_url),
         )
         
-        if not response.get("rows"):
+        raw_rows = response.get("rows") or []
+        coverage = _coverage(raw_rows, total_response, dimension_list)
+        has_totals = coverage and (coverage["total_clicks"] or coverage["total_impressions"])
+        if not raw_rows and not has_totals:
             return f"No search analytics data found for {site_url} in the last {days} days."
 
         rows = []
-        for row in response.get("rows", []):
+        for row in raw_rows:
             entry = {}
             for i, dim in enumerate(dimension_list):
                 entry[dim] = row.get("keys", [])[i] if i < len(row.get("keys", [])) else None
@@ -1094,9 +1097,10 @@ async def get_search_analytics(site_url: str, days: int = 28, dimensions: str = 
             "row_count": len(rows),
             "freshness": _freshness(settled, DATA_STATE, request["endDate"]),
         }
-        coverage = _coverage(response["rows"], total_response, dimension_list)
         if coverage:
             result["coverage"] = coverage
+        if not rows:
+            result["notes"] = ["No grouped rows returned, but the ungrouped totals contain traffic."]
         result["rows"] = rows
         return json.dumps(result)
     except Exception as e:
@@ -1776,7 +1780,10 @@ async def get_advanced_search_analytics(
             _settled_through(service, site_url),
         )
         
-        if not response.get("rows"):
+        raw_rows = response.get("rows") or []
+        coverage = _coverage(raw_rows, total_response, dimension_list)
+        has_totals = coverage and (coverage["total_clicks"] or coverage["total_impressions"])
+        if not raw_rows and not has_totals:
             no_data_msg = (
                 f"No search analytics data found for {site_url} with the specified parameters.\n\n"
                 f"Parameters used:\n"
@@ -1798,7 +1805,7 @@ async def get_advanced_search_analytics(
             return no_data_msg
         
         rows = []
-        for row in response.get("rows", []):
+        for row in raw_rows:
             entry = {}
             for i, dim in enumerate(dimension_list):
                 entry[dim] = row.get("keys", [])[i] if i < len(row.get("keys", [])) else None
@@ -1819,7 +1826,7 @@ async def get_advanced_search_analytics(
             present.sort(key=lambda r: r[sort_by], reverse=reverse)
             rows = present + [r for r in rows if r.get(sort_by) is None]
 
-        has_more = len(response.get("rows", [])) == effective_row_limit
+        has_more = len(raw_rows) == effective_row_limit
         result = {
             "site_url": site_url,
             "date_range": {"start": start_date, "end": end_date},
@@ -1837,9 +1844,10 @@ async def get_advanced_search_analytics(
         }
         if filter_lists:
             result["filter_lists"] = filter_lists
+        if not rows:
+            notes.append("No rows returned for this page of results, but the ungrouped totals contain traffic.")
         if notes:
             result["notes"] = notes
-        coverage = _coverage(response["rows"], total_response, dimension_list)
         if coverage:
             result["coverage"] = coverage
         result["rows"] = rows
